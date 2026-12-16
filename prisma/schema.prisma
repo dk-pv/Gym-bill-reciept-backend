@@ -1,0 +1,182 @@
+// Gym Billing — Phase 1 schema (receipts only; no login, see docs/FUTURE-LOGIN.md).
+// All tables live in the Postgres schema "gym_billing", set on the connection by
+// prisma.config.ts (CLI) and PrismaService (runtime).
+// Extra integrity rules Prisma cannot express (CHECK constraints, immutability trigger)
+// are appended by hand to the migration SQL.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  CARD
+  BANK_TRANSFER
+}
+
+enum ReceiptStatus {
+  ISSUED
+  VOID
+}
+
+enum SheetSyncStatus {
+  PENDING
+  SYNCED
+  FAILED
+}
+
+// Singleton row (id = 1, enforced by a CHECK constraint).
+model GymSettings {
+  id               Int      @id @default(1)
+  businessName     String   @map("business_name") @db.VarChar(120)
+  address          String   @db.VarChar(500)
+  phone            String?  @db.VarChar(20)
+  logoSha256       String?  @map("logo_sha256") @db.Char(64)
+  logo             Logo?    @relation(fields: [logoSha256], references: [sha256])
+  receiptPrefix    String   @map("receipt_prefix") @db.VarChar(4)
+  receiptFooter    String?  @map("receipt_footer") @db.VarChar(300)
+  gstEnabled       Boolean  @default(false) @map("gst_enabled")
+  gstin            String?  @db.Char(15)
+  gstLegalName     String?  @map("gst_legal_name") @db.VarChar(120)
+  pricesIncludeGst Boolean  @default(true) @map("prices_include_gst")
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("gym_settings")
+}
+
+// Uploaded logos, keyed by the SHA-256 of their bytes. Rows are never changed or deleted
+// (trigger), so a receipt's issuer snapshot can keep pointing at the logo it was issued with.
+model Logo {
+  sha256      String        @id @db.Char(64)
+  contentType String        @map("content_type") @db.VarChar(20)
+  data        Bytes
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  settings    GymSettings[]
+
+  @@map("logos")
+}
+
+model CatalogueItem {
+  id           String        @id @default(uuid()) @db.Uuid
+  name         String        @unique @db.VarChar(120)
+  description  String?       @db.VarChar(300)
+  price        Decimal       @db.Decimal(12, 2)
+  gstRate      Decimal       @default(0) @map("gst_rate") @db.Decimal(5, 2)
+  sacCode      String?       @map("sac_code") @db.VarChar(8)
+  active       Boolean       @default(true)
+  createdAt    DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  receiptItems ReceiptItem[]
+
+  @@map("catalogue_items")
+}
+
+// Gapless per-series counter; incremented with INSERT .. ON CONFLICT .. RETURNING
+// inside the receipt transaction, so the row lock serialises concurrent receipts.
+model ReceiptCounter {
+  prefix        String @db.VarChar(4)
+  financialYear String @map("financial_year") @db.Char(5)
+  lastNumber    Int    @map("last_number")
+
+  @@id([prefix, financialYear])
+  @@map("receipt_counters")
+}
+
+model Receipt {
+  id               String        @id @default(uuid()) @db.Uuid
+  receiptNumber    String        @unique @map("receipt_number") @db.VarChar(20)
+  financialYear    String        @map("financial_year") @db.Char(5)
+  status           ReceiptStatus @default(ISSUED)
+  issuedAt         DateTime      @default(now()) @map("issued_at") @db.Timestamptz(3)
+  // Member snapshot (Phase 1 has no member registry).
+  memberName       String        @map("member_name") @db.VarChar(120)
+  memberCode       String?       @map("member_code") @db.VarChar(40)
+  memberPhone      String?       @map("member_phone") @db.VarChar(15)
+  membershipType   String?       @map("membership_type") @db.VarChar(60)
+  membershipStart  DateTime?     @map("membership_start") @db.Date
+  membershipEnd    DateTime?     @map("membership_end") @db.Date
+  // Totals, all calculated by the server.
+  subtotal         Decimal       @db.Decimal(12, 2)
+  discount         Decimal       @db.Decimal(12, 2)
+  taxableAmount    Decimal       @map("taxable_amount") @db.Decimal(12, 2)
+  cgstAmount       Decimal       @map("cgst_amount") @db.Decimal(12, 2)
+  sgstAmount       Decimal       @map("sgst_amount") @db.Decimal(12, 2)
+  total            Decimal       @db.Decimal(12, 2)
+  // Payment (single payment per receipt in Phase 1).
+  paymentMethod    PaymentMethod @map("payment_method")
+  amountReceived   Decimal       @map("amount_received") @db.Decimal(12, 2)
+  changeDue        Decimal       @map("change_due") @db.Decimal(12, 2)
+  // Tax mode and issuer details as they were when the receipt was issued.
+  gstApplied       Boolean       @map("gst_applied")
+  pricesIncludeGst Boolean       @map("prices_include_gst")
+  issuer           Json
+  notes            String?       @db.VarChar(300)
+  // Idempotency: one receipt per client request key; the hash detects key reuse.
+  idempotencyKey   String        @unique @map("idempotency_key") @db.VarChar(100)
+  requestHash      String        @map("request_hash") @db.Char(64)
+  voidedAt         DateTime?     @map("voided_at") @db.Timestamptz(3)
+  voidReason       String?       @map("void_reason") @db.VarChar(300)
+  // Correction chain: a reissued receipt points at the void receipt it replaces.
+  reissuedFromId   String?       @unique @map("reissued_from_id") @db.Uuid
+  reissuedFrom     Receipt?      @relation("Reissue", fields: [reissuedFromId], references: [id])
+  reissuedAs       Receipt?      @relation("Reissue")
+  items            ReceiptItem[]
+  sheetSync        SheetSync?
+
+  @@index([issuedAt(sort: Desc)])
+  @@index([memberPhone])
+  @@index([memberCode])
+  @@map("receipts")
+}
+
+model ReceiptItem {
+  id              String        @id @default(uuid()) @db.Uuid
+  receiptId       String        @map("receipt_id") @db.Uuid
+  receipt         Receipt       @relation(fields: [receiptId], references: [id], onDelete: Restrict)
+  lineNo          Int           @map("line_no") @db.SmallInt
+  catalogueItemId String        @map("catalogue_item_id") @db.Uuid
+  catalogueItem   CatalogueItem @relation(fields: [catalogueItemId], references: [id], onDelete: Restrict)
+  // Snapshot of the catalogue item at issue time.
+  name            String        @db.VarChar(120)
+  sacCode         String?       @map("sac_code") @db.VarChar(8)
+  unitPrice       Decimal       @map("unit_price") @db.Decimal(12, 2)
+  quantity        Int
+  amount          Decimal       @db.Decimal(12, 2)
+  discount        Decimal       @db.Decimal(12, 2)
+  gstRate         Decimal       @map("gst_rate") @db.Decimal(5, 2)
+  taxableValue    Decimal       @map("taxable_value") @db.Decimal(12, 2)
+  cgstAmount      Decimal       @map("cgst_amount") @db.Decimal(12, 2)
+  sgstAmount      Decimal       @map("sgst_amount") @db.Decimal(12, 2)
+  lineTotal       Decimal       @map("line_total") @db.Decimal(12, 2)
+
+  @@unique([receiptId, lineNo])
+  @@index([catalogueItemId])
+  @@map("receipt_items")
+}
+
+// Outbox for the Google Sheets receipt history (src/sheets). A row is written in the same
+// transaction as its receipt and queued again when the receipt is voided, so a Sheets
+// outage never blocks or rolls back a receipt. `revision` changes on every re-queue, so a
+// sync that raced a void cannot mark the newer state as synced.
+model SheetSync {
+  receiptId     String          @id @map("receipt_id") @db.Uuid
+  receipt       Receipt         @relation(fields: [receiptId], references: [id], onDelete: Restrict)
+  status        SheetSyncStatus @default(PENDING)
+  revision      Int             @default(1)
+  attempts      Int             @default(0)
+  nextAttemptAt DateTime        @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  lastError     String?         @map("last_error") @db.VarChar(500)
+  syncedAt      DateTime?       @map("synced_at") @db.Timestamptz(3)
+  updatedAt     DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([status, nextAttemptAt])
+  @@map("sheet_sync")
+}

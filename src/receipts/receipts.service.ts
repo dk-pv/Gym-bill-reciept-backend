@@ -1,0 +1,467 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  UnprocessableEntityException,
+} from '@nestjs/common';
+import { Prisma } from '../generated/prisma/client.js';
+import type { GymSettings } from '../generated/prisma/client.js';
+import {
+  DB_SCHEMA,
+  isPrismaError,
+  PrismaService,
+} from '../database/prisma.service.js';
+import { Decimal, stableHash } from '../common/money.js';
+import { calculateReceipt } from './calculator.js';
+import { unsupportedCharacters } from './receipt-fonts.js';
+import { SheetsSyncService } from '../sheets/sheets.js';
+import {
+  financialYear,
+  formatReceiptNumber,
+  istDayStart,
+} from './numbering.js';
+import {
+  CreateReceiptDto,
+  ListReceiptsQuery,
+  QuoteReceiptDto,
+  ReceiptLineDto,
+} from './receipts.dto.js';
+
+type Db = PrismaService | Prisma.TransactionClient;
+
+const DETAIL = {
+  include: {
+    items: { orderBy: { lineNo: 'asc' } },
+    reissuedFrom: { select: { id: true, receiptNumber: true } },
+    reissuedAs: { select: { id: true, receiptNumber: true } },
+    sheetSync: { select: { status: true, lastError: true, syncedAt: true } },
+  },
+  omit: { idempotencyKey: true, requestHash: true },
+} satisfies Prisma.ReceiptDefaultArgs;
+
+export type ReceiptDetail = Prisma.ReceiptGetPayload<typeof DETAIL>;
+
+/** Business details as printed on a receipt, frozen at issue time. */
+export interface Issuer {
+  businessName: string;
+  address: string;
+  phone: string | null;
+  /** Key of the logo in the logos table (rows there never change). */
+  logoSha256: string | null;
+  gstin: string | null;
+  gstLegalName: string | null;
+  receiptFooter: string | null;
+}
+
+/** The issuer block a receipt issued now would carry. GST identity only in GST mode. */
+const toIssuer = (settings: GymSettings): Issuer => ({
+  businessName: settings.businessName,
+  address: settings.address,
+  phone: settings.phone,
+  logoSha256: settings.logoSha256,
+  gstin: settings.gstEnabled ? settings.gstin : null,
+  gstLegalName: settings.gstEnabled ? settings.gstLegalName : null,
+  receiptFooter: settings.receiptFooter,
+});
+
+const COUNTERS = Prisma.raw(`"${DB_SCHEMA}"."receipt_counters"`);
+
+/** Queues a receipt for the Google Sheets history again (after a void). */
+const requeueSheet = (receiptId: string) => ({
+  where: { receiptId },
+  create: { receiptId },
+  update: {
+    status: 'PENDING' as const,
+    revision: { increment: 1 },
+    attempts: 0,
+    nextAttemptAt: new Date(),
+    lastError: null,
+    syncedAt: null,
+  },
+});
+
+/** Rejects text the receipt fonts cannot draw, instead of printing empty boxes. */
+function assertPrintable(fields: Record<string, string | undefined>) {
+  for (const [field, value] of Object.entries(fields)) {
+    const missing = value ? unsupportedCharacters(value) : [];
+    if (missing.length) {
+      throw new BadRequestException(
+        `${field} contains characters the receipt cannot print: ${missing.join(' ')}`,
+      );
+    }
+  }
+}
+
+@Injectable()
+export class ReceiptsService {
+  private readonly log = new Logger('Receipts');
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly sheets: SheetsSyncService,
+  ) {}
+
+  /**
+   * Server-side totals for the editor and the save confirmation: everything the receipt
+   * would contain except its number and time. Nothing is saved.
+   *
+   * `quoteHash` fingerprints all of it. Saving must send the hash of the quote the user
+   * confirmed; if prices or settings changed in between, saving is refused (409) with the
+   * new quote, so a receipt never silently differs from what was confirmed.
+   */
+  async quote(dto: QuoteReceiptDto) {
+    return (await this.buildQuote(this.prisma, dto)).quote;
+  }
+
+  private async buildQuote(db: Db, dto: QuoteReceiptDto) {
+    const settings = await this.requireSettings(db);
+    const lines = await this.loadLines(db, dto.items);
+    const calc = this.calculate(lines, dto.discount, settings);
+    const received = dto.amountReceived
+      ? new Decimal(dto.amountReceived)
+      : calc.total;
+    const quote = {
+      ...calc,
+      lines: calc.lines.map((l, i) => ({
+        catalogueItemId: lines[i].item.id,
+        name: lines[i].item.name,
+        sacCode: lines[i].item.sacCode,
+        unitPrice: lines[i].item.price,
+        quantity: lines[i].quantity,
+        ...l,
+      })),
+      gstApplied: settings.gstEnabled,
+      pricesIncludeGst: settings.pricesIncludeGst,
+      issuer: toIssuer(settings),
+      amountReceived: received,
+      changeDue: Decimal.max(received.sub(calc.total), 0),
+    };
+    return {
+      quote: { ...quote, quoteHash: stableHash(quote) },
+      settings,
+      lines,
+      calc,
+    };
+  }
+
+  /**
+   * Issues a receipt exactly once per idempotency key. With `reissue`, the original is
+   * voided and the new receipt linked to it in the same transaction.
+   */
+  async issue(
+    dto: CreateReceiptDto,
+    idempotencyKey: string,
+    client: string,
+    reissue?: { originalId: string; reason: string },
+  ): Promise<ReceiptDetail> {
+    const requestHash = stableHash({ operation: reissue ?? 'create', dto });
+    const previous = await this.findReplay(idempotencyKey, requestHash);
+    if (previous) return previous;
+    if (
+      dto.membershipStart &&
+      dto.membershipEnd &&
+      dto.membershipEnd < dto.membershipStart
+    ) {
+      throw new BadRequestException(
+        'membershipEnd must not be before membershipStart',
+      );
+    }
+    assertPrintable({
+      memberName: dto.memberName,
+      memberCode: dto.memberCode,
+      membershipType: dto.membershipType,
+      notes: dto.notes,
+    });
+
+    try {
+      const receipt = await this.prisma.$transaction(
+        async (tx) => {
+          const { quote, settings, lines, calc } = await this.buildQuote(
+            tx,
+            dto,
+          );
+          if (quote.quoteHash !== dto.quoteHash) {
+            throw new ConflictException({
+              statusCode: 409,
+              message:
+                'Prices or settings changed after you checked this receipt. Review the new total and confirm again.',
+              quote,
+            });
+          }
+          const payment = this.payment(dto, calc.total);
+
+          if (reissue) await this.voidForReissue(tx, reissue);
+
+          // Taken last, so the counter row stays locked for as short a time as possible.
+          // A rollback also rolls the counter back: numbering stays gapless.
+          const issuedAt = new Date();
+          const fy = financialYear(issuedAt);
+          const [{ last_number }] = await tx.$queryRaw<
+            { last_number: number }[]
+          >`
+            INSERT INTO ${COUNTERS} AS c (prefix, financial_year, last_number)
+            VALUES (${settings.receiptPrefix}, ${fy}, 1)
+            ON CONFLICT (prefix, financial_year) DO UPDATE SET last_number = c.last_number + 1
+            RETURNING last_number`;
+
+          return tx.receipt.create({
+            data: {
+              receiptNumber: formatReceiptNumber(
+                settings.receiptPrefix,
+                fy,
+                last_number,
+              ),
+              financialYear: fy,
+              issuedAt,
+              memberName: dto.memberName,
+              memberCode: dto.memberCode,
+              memberPhone: dto.memberPhone,
+              membershipType: dto.membershipType,
+              membershipStart: dto.membershipStart
+                ? new Date(dto.membershipStart)
+                : null,
+              membershipEnd: dto.membershipEnd
+                ? new Date(dto.membershipEnd)
+                : null,
+              subtotal: calc.subtotal,
+              discount: calc.discount,
+              taxableAmount: calc.taxableAmount,
+              cgstAmount: calc.cgstAmount,
+              sgstAmount: calc.sgstAmount,
+              total: calc.total,
+              paymentMethod: dto.paymentMethod,
+              ...payment,
+              gstApplied: settings.gstEnabled,
+              pricesIncludeGst: settings.pricesIncludeGst,
+              issuer: { ...toIssuer(settings) },
+              notes: dto.notes,
+              idempotencyKey,
+              requestHash,
+              reissuedFromId: reissue?.originalId,
+              sheetSync: { create: {} },
+              items: {
+                create: lines.map(({ item, quantity }, i) => ({
+                  lineNo: i + 1,
+                  catalogueItemId: item.id,
+                  name: item.name,
+                  sacCode: item.sacCode,
+                  unitPrice: item.price,
+                  quantity,
+                  ...calc.lines[i],
+                })),
+              },
+            },
+            ...DETAIL,
+          });
+        },
+        { maxWait: 10_000, timeout: 20_000 },
+      );
+      this.log.log(
+        reissue
+          ? `Receipt ${receipt.receiptNumber} reissued for ${reissue.originalId} (client ${client})`
+          : `Receipt ${receipt.receiptNumber} issued (client ${client})`,
+      );
+      this.sheets.kick();
+      return receipt;
+    } catch (e) {
+      if (isPrismaError(e, 'P2002')) {
+        // The same key committed in a concurrent request: answer with that receipt.
+        const concurrent = await this.findReplay(idempotencyKey, requestHash);
+        if (concurrent) return concurrent;
+        if (reissue)
+          throw new ConflictException('This receipt has already been reissued');
+      }
+      throw e;
+    }
+  }
+
+  async void(
+    id: string,
+    reason: string,
+    client: string,
+  ): Promise<ReceiptDetail> {
+    const count = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.receipt.updateMany({
+        where: { id, status: 'ISSUED' },
+        data: {
+          status: 'VOID',
+          voidedAt: new Date(),
+          voidReason: reason,
+        },
+      });
+      if (count) await tx.sheetSync.upsert(requeueSheet(id));
+      return count;
+    });
+    if (count === 0) {
+      await this.get(id); // 404 if missing
+      throw new ConflictException('Receipt is already void');
+    }
+    this.log.log(`Receipt ${id} voided (client ${client})`);
+    this.sheets.kick();
+    return this.get(id);
+  }
+
+  async get(id: string): Promise<ReceiptDetail> {
+    const receipt = await this.prisma.receipt.findUnique({
+      where: { id },
+      ...DETAIL,
+    });
+    if (!receipt) throw new NotFoundException('Receipt not found');
+    return receipt;
+  }
+
+  /** The logo the receipt was issued with, for its PDF. */
+  async logo(receipt: ReceiptDetail): Promise<Buffer | undefined> {
+    const sha256 = (receipt.issuer as unknown as Issuer).logoSha256;
+    if (!sha256) return undefined;
+    const logo = await this.prisma.logo.findUnique({ where: { sha256 } });
+    return logo ? Buffer.from(logo.data) : undefined;
+  }
+
+  async list(query: ListReceiptsQuery) {
+    const q = query.q?.trim();
+    const where: Prisma.ReceiptWhereInput = {
+      status: query.status,
+      issuedAt: {
+        gte: query.from ? istDayStart(query.from) : undefined,
+        lt: query.to
+          ? new Date(istDayStart(query.to).getTime() + 86_400_000)
+          : undefined,
+      },
+      ...(q && {
+        OR: [
+          { receiptNumber: { contains: q, mode: 'insensitive' } },
+          { memberName: { contains: q, mode: 'insensitive' } },
+          { memberCode: { equals: q, mode: 'insensitive' } },
+          { memberPhone: { contains: q } },
+        ],
+      }),
+    };
+    const [total, data] = await this.prisma.$transaction([
+      this.prisma.receipt.count({ where }),
+      this.prisma.receipt.findMany({
+        where,
+        orderBy: { issuedAt: 'desc' },
+        skip: (query.page - 1) * query.pageSize,
+        take: query.pageSize,
+        select: {
+          id: true,
+          receiptNumber: true,
+          status: true,
+          issuedAt: true,
+          memberName: true,
+          memberCode: true,
+          memberPhone: true,
+          total: true,
+          paymentMethod: true,
+        },
+      }),
+    ]);
+    return { data, total, page: query.page, pageSize: query.pageSize };
+  }
+
+  private async findReplay(idempotencyKey: string, requestHash: string) {
+    const existing = await this.prisma.receipt.findUnique({
+      where: { idempotencyKey },
+      include: DETAIL.include,
+    });
+    if (!existing) return null;
+    if (existing.requestHash !== requestHash) {
+      throw new UnprocessableEntityException(
+        'Idempotency-Key has already been used for a different request',
+      );
+    }
+    const { idempotencyKey: _k, requestHash: _h, ...receipt } = existing;
+    return receipt;
+  }
+
+  private async requireSettings(db: Db) {
+    const settings = await db.gymSettings.findUnique({ where: { id: 1 } });
+    if (!settings) {
+      throw new ConflictException(
+        'Configure the gym settings before issuing receipts',
+      );
+    }
+    return settings;
+  }
+
+  private async loadLines(db: Db, lines: ReceiptLineDto[]) {
+    const ids = lines.map((l) => l.catalogueItemId);
+    if (new Set(ids).size !== ids.length) {
+      throw new BadRequestException(
+        'List each catalogue item once and use quantity instead',
+      );
+    }
+    const found = await db.catalogueItem.findMany({
+      where: { id: { in: ids } },
+    });
+    const byId = new Map(found.map((item) => [item.id, item]));
+    return lines.map((line) => {
+      const item = byId.get(line.catalogueItemId);
+      if (!item?.active) {
+        throw new BadRequestException(
+          `Catalogue item ${line.catalogueItemId} is not available`,
+        );
+      }
+      return { item, quantity: line.quantity };
+    });
+  }
+
+  private calculate(
+    lines: Awaited<ReturnType<ReceiptsService['loadLines']>>,
+    discount: string | undefined,
+    settings: { gstEnabled: boolean; pricesIncludeGst: boolean },
+  ) {
+    try {
+      return calculateReceipt(
+        lines.map(({ item, quantity }) => ({
+          unitPrice: item.price,
+          quantity,
+          gstRate: item.gstRate,
+        })),
+        new Decimal(discount ?? 0),
+        settings,
+      );
+    } catch (e) {
+      if (e instanceof RangeError) throw new BadRequestException(e.message);
+      throw e;
+    }
+  }
+
+  private payment(dto: CreateReceiptDto, total: Decimal) {
+    const amountReceived = dto.amountReceived
+      ? new Decimal(dto.amountReceived)
+      : total;
+    if (amountReceived.lt(total)) {
+      throw new BadRequestException('Amount received is less than the total');
+    }
+    if (dto.paymentMethod !== 'CASH' && !amountReceived.eq(total)) {
+      throw new BadRequestException('Only cash payments can include change');
+    }
+    return { amountReceived, changeDue: amountReceived.sub(total) };
+  }
+
+  private async voidForReissue(
+    tx: Prisma.TransactionClient,
+    { originalId, reason }: { originalId: string; reason: string },
+  ) {
+    const original = await tx.receipt.findUnique({
+      where: { id: originalId },
+      select: { id: true },
+    });
+    if (!original) throw new NotFoundException('Receipt to reissue not found');
+    // Already void (voided earlier, or by a concurrent reissue) is fine: the unique
+    // reissued_from_id then decides whether a replacement already exists.
+    const { count } = await tx.receipt.updateMany({
+      where: { id: originalId, status: 'ISSUED' },
+      data: {
+        status: 'VOID',
+        voidedAt: new Date(),
+        voidReason: `Reissued: ${reason}`.slice(0, 300),
+      },
+    });
+    if (count) await tx.sheetSync.upsert(requeueSheet(originalId));
+  }
+}

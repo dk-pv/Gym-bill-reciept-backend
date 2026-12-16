@@ -1,0 +1,69 @@
+import { ValidationPipe } from '@nestjs/common';
+import type { NestApplicationOptions } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import helmet from 'helmet';
+import { AppConfig } from './config.js';
+import { CSRF_HEADER } from './common/http.js';
+
+/** Pass to NestFactory.create: configureApp registers only the body parsers the API needs. */
+export const APP_OPTIONS: NestApplicationOptions = { bodyParser: false };
+
+/** Largest accepted JSON body; a 50-line receipt is about 5 KB. */
+export const JSON_LIMIT = '64kb';
+/** Largest accepted logo upload (also enforced by a CHECK constraint). */
+export const LOGO_LIMIT = '200kb';
+export const LOGO_TYPES = ['image/png', 'image/jpeg'];
+
+/** HTTP setup shared by main.ts and the e2e tests, so tests exercise the real stack. */
+export function configureApp(app: NestExpressApplication) {
+  const config = app.get(AppConfig);
+  app.setGlobalPrefix('api/v1');
+  app.set('trust proxy', config.trustProxy);
+  // Refuse requests for any other host name (DNS rebinding: a website pointing its own
+  // domain at 127.0.0.1 would otherwise be "same-origin" with the API and read receipts).
+  app.use(
+    (
+      req: { headers: { host?: string } },
+      res: { status(code: number): { json(body: unknown): void } },
+      next: () => void,
+    ) => {
+      const host = (req.headers.host ?? '')
+        .replace(/:\d+$/, '')
+        .replace(/^\[|\]$/g, '')
+        .toLowerCase();
+      if (config.allowedHosts.includes(host)) return next();
+      res.status(421).json({ statusCode: 421, message: 'Unknown host' });
+    },
+  );
+  app.use(helmet());
+  // JSON everywhere, raw bytes only for logo images; no form-encoded bodies.
+  app.useBodyParser('json', { limit: JSON_LIMIT });
+  app.useBodyParser('raw', { type: LOGO_TYPES, limit: LOGO_LIMIT });
+  // Responses carry member data; never let browsers or proxies cache them.
+  app.use(
+    (
+      _req: unknown,
+      res: { setHeader(k: string, v: string): void },
+      next: () => void,
+    ) => {
+      res.setHeader('Cache-Control', 'no-store');
+      next();
+    },
+  );
+  app.enableCors({
+    origin: config.corsOrigins,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+    allowedHeaders: ['Content-Type', 'Idempotency-Key', CSRF_HEADER],
+    exposedHeaders: ['Content-Disposition'],
+    maxAge: 600,
+  });
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+      transform: true,
+    }),
+  );
+  app.enableShutdownHooks();
+  return config;
+}

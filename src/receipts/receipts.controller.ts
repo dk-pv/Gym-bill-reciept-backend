@@ -1,0 +1,136 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Ip,
+  Module,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  StreamableFile,
+} from '@nestjs/common';
+import { ApiHeader, ApiProduces, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ReceiptsService } from './receipts.service.js';
+import { PdfFormat, renderReceiptPdf } from './receipt-pdf.js';
+import { FontsController } from './receipt-fonts.js';
+import { SheetsModule } from '../sheets/sheets.js';
+import {
+  CreateReceiptDto,
+  ListReceiptsQuery,
+  QuoteReceiptDto,
+  ReissueReceiptDto,
+  VoidReceiptDto,
+} from './receipts.dto.js';
+
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,100}$/;
+
+function idempotencyKey(value: string | undefined): string {
+  if (!value || !IDEMPOTENCY_KEY.test(value)) {
+    throw new BadRequestException(
+      'Idempotency-Key header is required (8-100 of A-Z a-z 0-9 _ -)',
+    );
+  }
+  return value;
+}
+
+const IdempotencyHeader = () =>
+  ApiHeader({
+    name: 'Idempotency-Key',
+    required: true,
+    description: 'Unique per receipt attempt (e.g. a UUID); retries reuse it.',
+  });
+
+@ApiTags('receipts')
+@Controller('receipts')
+export class ReceiptsController {
+  constructor(private readonly receipts: ReceiptsService) {}
+
+  /** Calculates totals for the billing screen without saving anything. */
+  @Post('quote')
+  @HttpCode(200)
+  quote(@Body() dto: QuoteReceiptDto) {
+    return this.receipts.quote(dto);
+  }
+
+  /** Issues a receipt. Retrying with the same Idempotency-Key returns the same receipt. */
+  @Post()
+  @IdempotencyHeader()
+  create(
+    @Body() dto: CreateReceiptDto,
+    @Headers('idempotency-key') key: string | undefined,
+    @Ip() client: string,
+  ) {
+    return this.receipts.issue(dto, idempotencyKey(key), client);
+  }
+
+  /** Receipt history, newest first. */
+  @Get()
+  list(@Query() query: ListReceiptsQuery) {
+    return this.receipts.list(query);
+  }
+
+  @Get(':id')
+  get(@Param('id', ParseUUIDPipe) id: string) {
+    return this.receipts.get(id);
+  }
+
+  /** The receipt as a PDF, for download, printing or WhatsApp sharing. */
+  @Get(':id/pdf')
+  @ApiProduces('application/pdf')
+  @ApiQuery({ name: 'format', enum: ['a4', 'thermal'], required: false })
+  async pdf(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('format') format?: string,
+  ) {
+    if (format !== undefined && format !== 'a4' && format !== 'thermal') {
+      throw new BadRequestException('format must be a4 or thermal');
+    }
+    const receipt = await this.receipts.get(id);
+    const pdf = await renderReceiptPdf(
+      receipt,
+      (format ?? 'thermal') as PdfFormat,
+      await this.receipts.logo(receipt),
+    );
+    return new StreamableFile(pdf, {
+      type: 'application/pdf',
+      disposition: `inline; filename="${receipt.receiptNumber.replaceAll('/', '-')}.pdf"`,
+    });
+  }
+
+  /** Voids an issued receipt. Receipts are never deleted or edited. */
+  @Post(':id/void')
+  @HttpCode(200)
+  void(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: VoidReceiptDto,
+    @Ip() client: string,
+  ) {
+    return this.receipts.void(id, dto.reason, client);
+  }
+
+  /** Corrects a receipt: voids it (if still issued) and issues its replacement atomically. */
+  @Post(':id/reissue')
+  @IdempotencyHeader()
+  reissue(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() { reason, ...dto }: ReissueReceiptDto,
+    @Headers('idempotency-key') key: string | undefined,
+    @Ip() client: string,
+  ) {
+    return this.receipts.issue(dto, idempotencyKey(key), client, {
+      originalId: id,
+      reason,
+    });
+  }
+}
+
+@Module({
+  imports: [SheetsModule],
+  controllers: [ReceiptsController, FontsController],
+  providers: [ReceiptsService],
+})
+export class ReceiptsModule {}

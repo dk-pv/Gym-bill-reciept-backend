@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+src/generated/
+*.tsbuildinfo
+
+# Secrets: never commit real environment files
+.env
+.env.*
+!.env.example
+
+# Licensed commercial font: installed by the client, never committed (docs/FONTS.md)
+assets/fonts/Mixcase.*
+
+# Google service account keys belong outside the project; never commit them
+*service-account*.json
+secrets/
