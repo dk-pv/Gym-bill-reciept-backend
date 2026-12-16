@@ -30,7 +30,14 @@ Row 1 is written automatically when column A is empty:
 - Status per receipt: `PENDING` (waiting), `SYNCED`, or `FAILED`.
   - Temporary problems (no internet, Google errors, rate limits): it stays `PENDING` and retries after 30 s, 1 min, 2 min, … up to once an hour, for as long as it takes.
   - Problems that need a person (wrong sheet ID, sheet not shared with the service account, revoked key, missing tab): `FAILED` with the reason.
-- The header chip shows the state: **up to date**, **N waiting**, **N failed**, or **not set up**. Hover it for the last error. **Retry** re-queues failed receipts (after fixing the cause) and retries waiting ones now. Each saved receipt also shows its own status.
+- The header chip shows the state. Hover it for details or the last error.
+  - **not set up**: no Google settings on the server (or they are wrong: the reason is shown).
+  - **not yet tested**: set up, but no receipt has reached the sheet yet, so the connection is not confirmed.
+  - **up to date**: everything is in the sheet (with the time of the last copy).
+  - **N waiting**: copies due within a minute.
+  - **Google unavailable, N waiting**: a copy failed for a temporary reason and is retried on its own.
+  - **N failed**: needs a person (see above).
+  - **status unavailable**: the API could not read the queue (database unreachable or not set up). Receipts cannot be saved then either; the page says why. **Retry** re-queues failed receipts (after fixing the cause) and retries waiting ones now. Each saved receipt also shows its own status.
 - The copy is one-way. Edits made in the sheet are not read back, and a receipt's row is overwritten if that receipt syncs again (for example when it is voided). Sorting and filtering the sheet is fine. Do not edit column A or rename the tab.
 
 ## Setup (the client's Google account)
@@ -53,7 +60,7 @@ A **service account** is a robot Google account that belongs to the client's Goo
    GOOGLE_SERVICE_ACCOUNT_KEY_FILE=C:\bnb-secrets\sheets-service-account.json
    ```
 
-   Restart the API. The header chip should change from "not set up" to "up to date" (or "N waiting" while it copies receipts saved earlier).
+   Restart the API. The header chip should change from "not set up" to "not yet tested", then to "up to date" once a receipt has been copied (or "N waiting" while it copies receipts saved earlier).
 7. **Check:** save a test receipt; its row should appear within a few seconds. Void it and check that its Status becomes `VOID`.
 
 If the key ever leaks: delete it under *Service account → Keys*, create a new one, and replace the file.

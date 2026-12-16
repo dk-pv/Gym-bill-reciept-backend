@@ -12,9 +12,10 @@ import {
   Post,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
-import type { Prisma } from '../generated/prisma/client.js';
+import type { Prisma, SheetSyncStatus } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { AppConfig } from '../config.js';
+import { describeError } from '../common/http.js';
 import type { Decimal } from '../common/money.js';
 import { istDate } from '../receipts/numbering.js';
 
@@ -312,6 +313,16 @@ export class SheetsSyncService
     return !!this.client;
   }
 
+  /**
+   * One receipt's copy in the sheet, as the app shows it: its queue status, except that a copy
+   * not yet made reads NOT_CONFIGURED while the sheet is not set up (it cannot be made until it
+   * is). null: no queue row (saved before Sheets sync existed).
+   */
+  receiptState(status: SheetSyncStatus | null | undefined) {
+    if (!status) return null;
+    return status !== 'SYNCED' && !this.configured ? 'NOT_CONFIGURED' : status;
+  }
+
   onApplicationBootstrap() {
     if (!this.client) return;
     this.timer = setInterval(() => void this.drain(), SYNC_INTERVAL_MS);
@@ -339,31 +350,51 @@ export class SheetsSyncService
           return this.pass();
         })
         .catch((e: unknown) =>
-          this.log.error(`Sync pass stopped: ${(e as Error).message}`),
+          this.log.error(`Sync pass stopped: ${describeError(e)}`),
         );
     }
     return this.chain;
   }
 
+  /**
+   * The sheet's state. "connected" only once a receipt has actually reached the sheet, never
+   * because the API started. When the database itself fails, the request answers 503 instead.
+   */
   async status() {
     const groups = await this.prisma.sheetSync.groupBy({
       by: ['status'],
       _count: { _all: true },
+      _max: { syncedAt: true },
     });
     const count = (s: string) =>
       groups.find((g) => g.status === s)?._count._all ?? 0;
+    const [pending, synced, failed] = [count('PENDING'), count('SYNCED'), count('FAILED')];
     const latest = await this.prisma.sheetSync.findFirst({
       where: { status: { not: 'SYNCED' }, lastError: { not: null } },
       orderBy: { updatedAt: 'desc' },
       select: { lastError: true },
     });
+    const state = !this.client
+      ? 'not_configured'
+      : failed
+        ? 'failed' // needs a person: credentials, sharing, sheet or tab name
+        : pending && latest
+          ? 'google_unavailable' // a copy failed and is retried on its own (Google down, slow or rate-limiting)
+          : pending
+            ? 'pending'
+            : synced
+              ? 'connected'
+              : 'not_verified'; // set up, but nothing has been copied yet
     return {
+      state,
       configured: this.configured,
       problem: this.problem ?? null,
-      pending: count('PENDING'),
-      synced: count('SYNCED'),
-      failed: count('FAILED'),
+      pending,
+      synced,
+      failed,
       lastError: latest?.lastError ?? null,
+      lastSyncedAt:
+        groups.find((g) => g.status === 'SYNCED')?._max.syncedAt ?? null,
     };
   }
 
@@ -422,7 +453,7 @@ export class SheetsSyncService
       const message = (
         e instanceof SheetsError
           ? e.message
-          : `Unexpected error: ${(e as Error).message}`
+          : `Unexpected error: ${describeError(e)}`
       ).slice(0, 500);
       await this.prisma.sheetSync.updateMany({
         where: mine,

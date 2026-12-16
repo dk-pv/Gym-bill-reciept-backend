@@ -48,7 +48,7 @@ The API refuses to start if a required variable is missing.
 
 ## Database
 
-The migration is in `prisma/migrations/20261214000000_init`. It has **not been applied to any Neon database**.
+The migrations are in `prisma/migrations/`: `20261214000000_init` and `20261215000000_sheets_sync_and_bnb_details`. They have **not been applied to any Neon database**. Until they are, the API starts but answers 503 "The receipt database is not set up", and `/health` lists them as pending.
 
 `prisma.config.ts` adds `?schema=gym_billing` to the migration URL, so Prisma's own `_prisma_migrations` table also goes in that schema.
 
@@ -117,7 +117,7 @@ npm run start:dev    # watch mode
 npm run start:prod   # node dist/main.js (after npm run build)
 ```
 
-Health check: `GET /api/v1/health` returns `200 {"status":"ok","database":"up"}`, or `503` when the database is unreachable.
+Health check: `GET /api/v1/health` returns `200 {"status":"ok","database":"up","schema":"ready"}`, or `503` when the database is unreachable or its migrations are not applied ([DEPLOYMENT.md §9](docs/DEPLOYMENT.md#9-health-checks-and-logging)).
 
 ## Checks
 
@@ -138,7 +138,7 @@ Requests that change data (`POST`, `PUT`, `PATCH`, `DELETE`) must send the heade
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/health` | Database check. Not rate-limited. |
+| GET | `/health` | Database reachable and fully migrated (503 lists the migrations not applied). Not rate-limited. |
 | GET | `/settings` | 404 until configured |
 | PUT | `/settings` | Business name, address, phone, receipt prefix (1-4 of A-Z 0-9), footer, GST mode. The web app has no screen for this: the BAR N BOX details are fixed. GST can be switched on only when every active item has a SAC code. |
 | PUT | `/settings/logo` | Body is the image file itself: `Content-Type: image/png` or `image/jpeg`, at most 200 KB and 2000 × 2000 px. At most 10 uploads an hour. |
@@ -156,11 +156,12 @@ Requests that change data (`POST`, `PUT`, `PATCH`, `DELETE`) must send the heade
 | POST | `/receipts/:id/reissue` | The create body plus `reason`. Voids the original and issues the corrected receipt in one transaction. `Idempotency-Key` is required. |
 | GET | `/fonts` | `{mixcaseInstalled, fonts}`: the receipt fonts |
 | GET | `/fonts/:key` | A receipt font file (`mixcase`, `noto-sans`, `noto-sans-tamil`, `noto-sans-malayalam`), for the browser preview |
-| GET | `/sheets/status` | Google Sheets: configured or not, counts of pending, synced and failed receipts, last error |
+| GET | `/sheets/status` | Google Sheets: `state` (`not_configured`, `not_verified`, `connected`, `pending`, `google_unavailable`, `failed`), counts of pending, synced and failed receipts, last error, last copy time. 503 when the database is unreachable or not set up. |
 | POST | `/sheets/retry` | Re-queues failed receipts and retries waiting ones now |
 
 - **Money** is sent and returned as decimal strings (`"1500.00"`). The browser never sends prices or totals, only item IDs and quantities, a discount, the payment method and the amount received. A receipt's subtotal is at most ₹1,00,00,000.
 - **Text** that the receipt fonts cannot print (emoji, Chinese, …) is refused with 400 naming the characters. ₹, accented Latin, Tamil and Malayalam print ([FONTS.md](docs/FONTS.md)).
+- **Text fields** (member, items, settings, void reasons) are also refused with 400 when they are blank, or contain control characters or the Unicode direction overrides that make text read backwards. Notes, descriptions, the address and the footer may contain line breaks; one-line fields may not.
 - **Totals** are computed by the server. Each receipt keeps copies of its items, prices, tax and business details, so later catalogue or settings changes never alter it.
 - **Receipt numbers** look like `PREFIX/YY-YY/NNNNN`, for example `BNB/26-27/00001`.
   - Numbering runs per prefix and per Indian financial year (April-March, Asia/Kolkata).
@@ -189,6 +190,6 @@ Phase 1 has **no authentication or authorisation**. What remains in place:
   - Helmet security headers are sent.
   - API responses carry `Cache-Control: no-store`.
   - Error responses never contain stack traces or SQL.
-- **Logging:** issues, reissues and voids are logged with receipt number and client IP. Member details and void reasons are not logged.
+- **Logging:** issues, reissues and voids are logged with receipt number and client IP. Unexpected errors are logged as the route, the error type and code, and the app code where it failed. Their message is not logged, because database errors quote the data that failed. Member details and void reasons are not logged.
 - **Secrets** stay in `.env` (gitignored) or the host's environment. The web app never holds database credentials.
 - **Least privilege:** use the restricted database role in [DEPLOYMENT.md §7](docs/DEPLOYMENT.md#7-least-privilege-database-role) for the running API.

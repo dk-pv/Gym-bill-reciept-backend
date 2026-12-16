@@ -3,7 +3,7 @@ import type { NestApplicationOptions } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import { AppConfig } from './config.js';
-import { CSRF_HEADER } from './common/http.js';
+import { CSRF_HEADER, QuietErrorsFilter } from './common/http.js';
 
 /** Pass to NestFactory.create: configureApp registers only the body parsers the API needs. */
 export const APP_OPTIONS: NestApplicationOptions = { bodyParser: false };
@@ -64,6 +64,7 @@ export function configureApp(app: NestExpressApplication) {
       transform: true,
     }),
   );
+  app.useGlobalFilters(new QuietErrorsFilter(app.getHttpAdapter()));
   app.enableShutdownHooks();
   return config;
 }

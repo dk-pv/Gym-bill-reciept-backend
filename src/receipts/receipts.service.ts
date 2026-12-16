@@ -15,7 +15,6 @@ import {
 } from '../database/prisma.service.js';
 import { Decimal, stableHash } from '../common/money.js';
 import { calculateReceipt } from './calculator.js';
-import { unsupportedCharacters } from './receipt-fonts.js';
 import { SheetsSyncService } from '../sheets/sheets.js';
 import {
   financialYear,
@@ -81,18 +80,6 @@ const requeueSheet = (receiptId: string) => ({
     syncedAt: null,
   },
 });
-
-/** Rejects text the receipt fonts cannot draw, instead of printing empty boxes. */
-function assertPrintable(fields: Record<string, string | undefined>) {
-  for (const [field, value] of Object.entries(fields)) {
-    const missing = value ? unsupportedCharacters(value) : [];
-    if (missing.length) {
-      throw new BadRequestException(
-        `${field} contains characters the receipt cannot print: ${missing.join(' ')}`,
-      );
-    }
-  }
-}
 
 @Injectable()
 export class ReceiptsService {
@@ -168,13 +155,6 @@ export class ReceiptsService {
         'membershipEnd must not be before membershipStart',
       );
     }
-    assertPrintable({
-      memberName: dto.memberName,
-      memberCode: dto.memberCode,
-      membershipType: dto.membershipType,
-      notes: dto.notes,
-    });
-
     try {
       const receipt = await this.prisma.$transaction(
         async (tx) => {
@@ -303,13 +283,16 @@ export class ReceiptsService {
     return this.get(id);
   }
 
-  async get(id: string): Promise<ReceiptDetail> {
+  async get(id: string) {
     const receipt = await this.prisma.receipt.findUnique({
       where: { id },
       ...DETAIL,
     });
     if (!receipt) throw new NotFoundException('Receipt not found');
-    return receipt;
+    return {
+      ...receipt,
+      sheetStatus: this.sheets.receiptState(receipt.sheetSync?.status),
+    };
   }
 
   /** The logo the receipt was issued with, for its PDF. */
@@ -356,10 +339,19 @@ export class ReceiptsService {
           memberPhone: true,
           total: true,
           paymentMethod: true,
+          sheetSync: { select: { status: true } },
         },
       }),
     ]);
-    return { data, total, page: query.page, pageSize: query.pageSize };
+    return {
+      data: data.map(({ sheetSync, ...r }) => ({
+        ...r,
+        sheetStatus: this.sheets.receiptState(sheetSync?.status),
+      })),
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+    };
   }
 
   private async findReplay(idempotencyKey: string, requestHash: string) {

@@ -1,8 +1,15 @@
 import { createHash } from 'node:crypto';
+import { Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type TestAgent from 'supertest/lib/agent.js';
+import pg from 'pg';
 import request from 'supertest';
-import { PrismaService } from '../src/database/prisma.service.js';
+import {
+  DB_NOT_SET_UP,
+  DB_UNREACHABLE,
+  MIGRATIONS,
+  PrismaService,
+} from '../src/database/prisma.service.js';
 import { binary, client, createApp, CSRF, key, png } from './helpers.js';
 
 type Agent = TestAgent;
@@ -151,7 +158,7 @@ describe('Billing (e2e)', () => {
         .set(CSRF)
         .send({ name: 'Gym 健身', price: '1' })
         .expect(400);
-      expect(res.body.message).toContain('健');
+      expect(String(res.body.message)).toContain('健');
     });
 
     it('keeps GST mode off unless a valid GSTIN and legal name are given', async () => {
@@ -299,7 +306,7 @@ describe('Billing (e2e)', () => {
 
     it('rejects member text the receipt cannot print, and accepts Tamil, Malayalam and accents', async () => {
       const bad = await issue(simpleReceipt({ memberName: 'Ravi 💪' })).expect(400);
-      expect(bad.body.message).toContain('memberName');
+      expect(String(bad.body.message)).toContain('memberName');
       const ok = await issue(
         simpleReceipt({
           memberName: 'அருண் / അരുൺ / José',
@@ -307,6 +314,22 @@ describe('Billing (e2e)', () => {
         }),
       ).expect(201);
       expect(ok.body.memberName).toBe('அருண் / അരുൺ / José');
+
+      // Blank text, control characters (NUL used to reach PostgreSQL and fail with 500) and
+      // bidi overrides (which can make a name read backwards) are refused with 400.
+      for (const memberName of [' ', 'Asha\u0000Menon', 'Asha\nMenon', 'Asha\u202eMenon']) {
+        const res = await issue(simpleReceipt({ memberName })).expect(400);
+        expect(String(res.body.message)).toContain('memberName');
+      }
+      await issue(simpleReceipt({ memberCode: 'M-\u0000' })).expect(400);
+      await issue(simpleReceipt({ membershipType: 'Gold\u0007' })).expect(400);
+      await agent.post('/api/v1/catalogue').set(CSRF).send({ name: 'Bad\u0000', price: '1' }).expect(400);
+      await agent.get('/api/v1/receipts').query({ q: 'a\u0000' }).expect(400);
+      await agent
+        .post(`/api/v1/receipts/${ok.body.id}/void`)
+        .set(CSRF)
+        .send({ reason: 'Wrong \u0000 name' })
+        .expect(400);
     });
 
     it('refuses a subtotal above 1 crore with 400, not a database error', async () => {
@@ -624,6 +647,16 @@ describe('Billing (e2e)', () => {
       const status = await agent.get('/api/v1/sheets/status').expect(200);
       expect(status.body).toMatchObject({ configured: false, problem: null });
       expect(status.body.pending).toBeGreaterThan(0);
+      // Sheets is not set up here: the receipt reads "not configured", not pending.
+      const detail = await agent.get(`/api/v1/receipts/${r.id}`).expect(200);
+      expect(detail.body.sheetStatus).toBe('NOT_CONFIGURED');
+      const list = await agent
+        .get('/api/v1/receipts')
+        .query({ q: r.receiptNumber })
+        .expect(200);
+      expect(
+        list.body.data.find((x: { id: string }) => x.id === r.id),
+      ).toMatchObject({ sheetStatus: 'NOT_CONFIGURED' });
     });
   });
 
@@ -809,10 +842,11 @@ describe('Billing (e2e)', () => {
       await putSettings({ receiptPrefix: 'FAIL' }).expect(200);
       await prisma.$executeRawUnsafe(`
         CREATE FUNCTION gym_billing.test_explode() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN IF NEW.name = 'Explode' THEN RAISE EXCEPTION 'simulated storage failure'; END IF; RETURN NEW; END $$`);
+        BEGIN IF NEW.name = 'Explode' THEN RAISE EXCEPTION 'simulated storage failure for %', NEW.name; END IF; RETURN NEW; END $$`);
       await prisma.$executeRawUnsafe(`
         CREATE TRIGGER test_explode BEFORE INSERT ON gym_billing.receipt_items
         FOR EACH ROW EXECUTE FUNCTION gym_billing.test_explode()`);
+      const logged = vi.spyOn(Logger.prototype, 'error');
       try {
         const bomb = await addItem({
           name: 'Explode',
@@ -825,10 +859,15 @@ describe('Billing (e2e)', () => {
         expect(JSON.stringify(failed.body)).not.toMatch(
           /simulated|gym_billing|receipt_items/,
         );
+        // The log says where it failed, but not the database message: it quotes the data.
+        const log = logged.mock.calls.flat().map(String).join('\n');
+        expect(log).toMatch(/POST \/api\/v1\/receipts failed: \w+/);
+        expect(log).not.toMatch(/simulated|Explode|Asha/);
         expect(await prisma.receipt.count()).toBe(before);
         const next = await issue(simpleReceipt()).expect(201);
         expect(next.body.receiptNumber).toMatch(/\/00001$/);
       } finally {
+        logged.mockRestore();
         await prisma.$executeRawUnsafe(
           'DROP TRIGGER test_explode ON gym_billing.receipt_items',
         );
@@ -838,7 +877,7 @@ describe('Billing (e2e)', () => {
       }
     });
 
-    it('reports an unreachable database as 503 on health and a generic 500 elsewhere', async () => {
+    it('reports an unreachable database as 503, saying so without internals', async () => {
       const realUrl = process.env.DATABASE_URL;
       process.env.DATABASE_URL =
         'postgresql://postgres:postgres@127.0.0.1:1/unreachable';
@@ -847,20 +886,68 @@ describe('Billing (e2e)', () => {
       try {
         const server = broken.getHttpServer();
         const health = await request(server).get('/api/v1/health').expect(503);
-        expect(health.body).toEqual({ status: 'error', database: 'down' });
-        const failed = await request(server)
-          .get('/api/v1/catalogue')
-          .expect(500);
-        expect(failed.body).toEqual({
-          statusCode: 500,
-          message: 'Internal server error',
+        expect(health.body).toEqual({
+          status: 'error',
+          database: 'down',
+          message: DB_UNREACHABLE,
         });
+        for (const path of ['/api/v1/catalogue', '/api/v1/sheets/status']) {
+          const failed = await request(server).get(path).expect(503);
+          expect(failed.body).toEqual({ statusCode: 503, message: DB_UNREACHABLE });
+        }
       } finally {
         await broken.close();
       }
       await request(app.getHttpServer())
         .get('/api/v1/health')
-        .expect(200, { status: 'ok', database: 'up' });
+        .expect(200, { status: 'ok', database: 'up', schema: 'ready' });
+    });
+
+    it('says a database without this app\'s tables is not set up (503), naming the table in the log only', async () => {
+      // A second, empty database on the same local server: like one the migrations never ran on.
+      const realUrl = process.env.DATABASE_URL!;
+      const admin = new pg.Client({ connectionString: realUrl });
+      await admin.connect();
+      await admin
+        .query('CREATE DATABASE gym_billing_unmigrated')
+        .catch((e: { code?: string }) => {
+          if (e.code !== '42P04') throw e; // left by an earlier run
+        })
+        .finally(() => admin.end());
+      process.env.DATABASE_URL = realUrl.replace(/\/[^/]+$/, '/gym_billing_unmigrated');
+      const logged = vi.spyOn(Logger.prototype, 'error');
+      const bare = await createApp();
+      process.env.DATABASE_URL = realUrl;
+      try {
+        const server = bare.getHttpServer();
+        expect(MIGRATIONS).toContain('20261215000000_sheets_sync_and_bnb_details');
+        const health = await request(server).get('/api/v1/health').expect(503);
+        expect(health.body).toEqual({
+          status: 'error',
+          database: 'up',
+          schema: 'not set up',
+          pending: MIGRATIONS,
+          message: DB_NOT_SET_UP,
+        });
+        // Readable by the web app even without CORS, to tell a stopped server from a refused page.
+        expect(health.headers['cross-origin-resource-policy']).toBe('cross-origin');
+        for (const path of ['/api/v1/settings', '/api/v1/catalogue', '/api/v1/sheets/status']) {
+          const failed = await request(server).get(path).expect(503);
+          expect(failed.body).toEqual({ statusCode: 503, message: DB_NOT_SET_UP });
+        }
+        expect(logged.mock.calls.map((c) => String(c[0]))).toContain(
+          'GET /api/v1/sheets/status failed: database not set up: table gym_billing.sheet_sync is missing (P2021). Apply the migrations.',
+        );
+        // Said once at start too, not only as failing requests.
+        await vi.waitFor(() =>
+          expect(logged).toHaveBeenCalledWith(
+            expect.stringContaining(`migrations not applied: ${MIGRATIONS.join(', ')}`),
+          ),
+        );
+      } finally {
+        logged.mockRestore();
+        await bare.close();
+      }
     });
   });
 });

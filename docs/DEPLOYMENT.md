@@ -46,6 +46,7 @@ Steps, to be run only once the client approves database deployment:
 3. **Update `backend/.env`.**
    - Set `DATABASE_URL` to the pooled string and `DATABASE_URL_UNPOOLED` to the direct string.
    - Keep the old values somewhere safe first.
+   - In both strings, change `sslmode=require` to `sslmode=verify-full`. The driver (pg 8) already checks the certificate and host name for `require`, but warns that pg 9 will stop checking them; `verify-full` keeps the check and ends the warning.
    - Never commit `.env`.
 4. **Check the target before migrating:**
 
@@ -56,7 +57,7 @@ Steps, to be run only once the client approves database deployment:
 
    This is read-only.
    - The `Datasource` line must show the **new** project's host, with schema `gym_billing`.
-   - It should list `20261214000000_init` as not yet applied.
+   - It should list both migrations, `20261214000000_init` and `20261215000000_sheets_sync_and_bnb_details`, as not yet applied.
    - If it shows the CRM database's host, stop and fix `.env`.
 5. **Apply the migration:**
 
@@ -172,11 +173,15 @@ Notes:
 
 ## 9. Health checks and logging
 
-- `GET /api/v1/health` returns `200` when the API and database are up, and `503` when the database is unreachable. It is not rate-limited.
+- `GET /api/v1/health` is not rate-limited. It returns:
+  - `200 {"status":"ok","database":"up","schema":"ready"}` when the database is reachable and has every migration applied;
+  - `503` with `"database":"down"` when the database cannot be reached;
+  - `503` with `"schema":"not set up"` and the `pending` migration names when it is reachable but not migrated (for example the wrong database).
+- At start, the API logs an error if the database is not set up, and a warning if it also holds other apps' tables. While the database is unreachable or not set up, requests that need it answer `503` with a plain message ("Cannot connect to the receipt database…" or "The receipt database is not set up…"), and the log names the missing table.
 - Logs go to stdout and stderr. They record:
   - startup
   - each receipt issued, reissued or voided, with receipt number or ID and the client IP
-  - unexpected errors, with stack traces in the logs only, never in responses
+  - unexpected errors: the route, the error type and code, and the app code where it failed. The message is left out, because database errors quote the data. Responses only say "Internal server error".
 
   Member details, void reasons and secrets are not logged.
 - A Node `DeprecationWarning` about `client.query()` comes from inside `@prisma/adapter-pg` (upstream) and is harmless.

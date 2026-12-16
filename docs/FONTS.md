@@ -41,4 +41,5 @@ The Noto fonts are in `backend/assets/fonts/` under the SIL Open Font License 1.
 ## What has been verified
 
 - With Noto Sans (Mixcase not installed): ₹, accented Latin, Tamil and Malayalam render correctly in the PDF, the preview and the browser printout. The PDF embeds only the subset of the fonts it uses.
+- **Copying text from a PDF:** Tamil and Malayalam are drawn as shaped glyphs (letters reordered and joined), which viewers cannot turn back into text. Lines in those scripts therefore carry their text as typed (PDF `ActualText`). Viewers that read it, such as the PDF reader used for this check, copy and search them exactly. Viewers that ignore it, such as xpdf 4.00 `pdftotext`, copy those lines wrongly or not at all. Latin lines copy correctly everywhere.
 - **Not verified:** Mixcase itself, because no licensed file is available. After installing it, check a receipt with ₹ and with Tamil and Malayalam names on screen, in the PDF and on paper.

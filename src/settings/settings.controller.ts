@@ -27,6 +27,7 @@ import {
 } from 'class-validator';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import { assertDrawableImage } from '../receipts/receipt-pdf.js';
+import { ReceiptText } from '../receipts/receipt-fonts.js';
 
 export const PHONE_PATTERN = /^\+?[0-9]{10,13}$/;
 /** The business phone as printed, e.g. "(+91) 96457 84580". */
@@ -55,9 +56,9 @@ const IsGstin = () =>
   });
 
 class GymSettingsDto {
-  @IsString() @Length(1, 120) businessName: string;
+  @IsString() @Length(1, 120) @ReceiptText() businessName: string;
   /** Printed as written; line breaks are kept. */
-  @IsString() @Length(1, 500) address: string;
+  @IsString() @Length(1, 500) @ReceiptText(true) address: string;
   @IsOptional()
   @Matches(DISPLAY_PHONE, {
     message: 'phone must be 10-13 digits, optionally with + ( ) spaces or -',
@@ -69,11 +70,11 @@ class GymSettingsDto {
   })
   receiptPrefix: string;
   /** Printed centred; line breaks are kept. */
-  @IsOptional() @IsString() @MaxLength(300) receiptFooter?: string;
+  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) receiptFooter?: string;
   /** Leave false until the GST registration has been verified (see docs/GST.md). */
   @IsBoolean() gstEnabled: boolean;
   @IsOptional() @IsGstin() gstin?: string;
-  @IsOptional() @IsString() @Length(1, 120) gstLegalName?: string;
+  @IsOptional() @IsString() @Length(1, 120) @ReceiptText() gstLegalName?: string;
   /** Whether catalogue prices already include GST (only used when gstEnabled). */
   @IsBoolean() pricesIncludeGst: boolean;
 }

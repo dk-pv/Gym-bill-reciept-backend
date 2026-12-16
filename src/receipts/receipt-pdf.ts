@@ -14,17 +14,32 @@ export type PdfFormat = 'a4' | 'thermal';
  */
 const MM = 72 / 25.4;
 const A4 = { width: 595.28, height: 841.89, margin: 15 * MM };
-/** Receipt paper and ink colours (sampled by eye from the client's reference). */
-export const PAPER = '#EADFCB';
+/**
+ * Measured from the client's reference receipt image (80 mm across): the paper colour (its
+ * most common pixel), 5.5 mm margins, body text 8.4 pt in Noto Sans (the width of its longest
+ * lines), the title 1.33x the body, and the spacing around dividers. Ink: a warm near-black
+ * (the cores of its bold strokes).
+ */
+export const PAPER = '#D8CCB4';
 export const INK = '#1E1A15';
 const WIDTH = 80 * MM; // paper
-const PADDING = 4 * MM; // 72 mm print area
-const BASE_SIZE = 8.5; // pt
-const LINE = 1.5; // line height, in font sizes
+const PADDING = 5.5 * MM; // 69 mm print area, inside the printer's 72 mm
+const BASE_SIZE = 8.4; // pt
+const LINE = 1.6; // line height, in font sizes
+const TITLE = 1.33; // title size, in body sizes
+/** Block heights, in body sizes: a dashed divider, the solid line over TOTAL, a blank gap. */
+const RULE_H = 2.4;
+const SOLID_H = 0.7;
+const GAP_H = 1.1;
+const ITEM_GAP = 0.35;
+/** Mixcase and these Noto files have one weight: bold is drawn by stroking the outlines. */
+const BOLD_STROKE = 1 / 28; // of the font size; the preview uses the same (-webkit-text-stroke)
 
+// As on the reference receipt: ₹40350.00, without thousands separators.
 const INR = new Intl.NumberFormat('en-IN', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
+  useGrouping: false,
 });
 const IST_DATE = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Kolkata',
@@ -36,10 +51,13 @@ const IST_TIME = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
   hour: '2-digit',
   minute: '2-digit',
+  second: '2-digit',
   hour12: true,
 });
 
 export const money = (d: Decimal) => `₹${INR.format(Number(d.toFixed(2)))}`;
+/** Item prices as on the reference receipt: ₹20000 and ₹350, with paise only when there are some. */
+export const itemMoney = (d: Decimal) => (d.isInteger() ? `₹${d.toFixed(0)}` : money(d));
 /** A calendar date column (stored as UTC midnight) as DD/MM/YYYY. */
 const day = (d: Date) =>
   d.toISOString().slice(0, 10).split('-').reverse().join('/');
@@ -59,8 +77,8 @@ export function assertDrawableImage(data: Buffer) {
 // Layout: measured primitives, positioned before anything is drawn.
 
 export type Prim =
-  | { t: 'text'; text: string; x: number; y: number; size: number; width: number }
-  | { t: 'rule'; x1: number; x2: number; y: number }
+  | { t: 'text'; text: string; x: number; y: number; size: number; width: number; bold?: boolean }
+  | { t: 'rule'; x1: number; x2: number; y: number; dashed: boolean }
   | { t: 'image'; data: Buffer; x: number; y: number; w: number; h: number };
 
 /** Primitives with y relative to the block top. A block is never split across pages. */
@@ -78,6 +96,18 @@ export interface Page {
 }
 
 const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
+/** Where a word too long for its line may break (components/bnb-receipt.tsx uses the same). */
+const BREAK_AFTER = /(?<=[-/_])/;
+/** Fonts whose text is shaped (glyphs reordered and merged); see renderReceiptPdf. */
+const SHAPED_SCRIPTS = new Set(['noto-sans-tamil', 'noto-sans-malayalam']);
+/**
+ * The baseline within a line, in font sizes, where a browser puts it: half the leading, then
+ * the first font's ascent. Keeps the PDF's lines where the preview's are.
+ */
+const BASELINE = (() => {
+  const f = RECEIPT_FONTS[0].font;
+  return LINE / 2 + (f.ascent + f.descent) / 2 / f.unitsPerEm;
+})();
 
 function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
   const inner = (WIDTH - 2 * PADDING) * scale;
@@ -89,29 +119,38 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
       0,
     );
 
-  /** Greedy word wrap; a word longer than the line breaks between characters. */
+  /**
+   * Greedy word wrap at spaces. A word longer than the line (a long member ID) breaks after
+   * - / or _ (the same places the browser preview may break), and between characters only
+   * when a part is still too long.
+   */
   const wrap = (text: string, width: number, size: number) => {
     const lines: string[] = [];
     let line = '';
+    const fits = (s: string) => measure(s.trimEnd(), size) <= width;
     const push = () => {
       lines.push(line.trimEnd());
       line = '';
     };
-    for (const word of text.split(/(?<= )/)) {
-      if (measure(line + word.trimEnd(), size) <= width) {
-        line += word;
-        continue;
+    const add = (parts: string[], fallback: (part: string) => void) => {
+      for (const part of parts) {
+        if (fits(line + part)) {
+          line += part;
+          continue;
+        }
+        if (line) push();
+        if (fits(part)) line = part;
+        else fallback(part);
       }
-      if (line) push();
-      if (measure(word.trimEnd(), size) <= width) {
-        line = word;
-        continue;
-      }
-      for (const { segment } of graphemes.segment(word)) {
-        if (line && measure(line + segment, size) > width) push();
-        line += segment;
-      }
-    }
+    };
+    add(text.split(/(?<= )/), (word) =>
+      add(word.split(BREAK_AFTER), (part) => {
+        for (const { segment } of graphemes.segment(part)) {
+          if (line && !fits(line + segment)) push();
+          line += segment;
+        }
+      }),
+    );
     push();
     return lines;
   };
@@ -123,24 +162,28 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
     top: number,
     size: number,
     align: 'left' | 'right' | 'center',
+    bold: boolean,
   ): Prim => {
     const w = measure(text, size);
     const left =
       align === 'left' ? x : align === 'right' ? x + width - w : x + (width - w) / 2;
-    return { t: 'text', text, x: left, y: top + size * 1.1, size, width: w };
+    return { t: 'text', text, x: left, y: top + size * BASELINE, size, width: w, bold };
+  };
+
+  const line = (heightRel: number, dashed: boolean): Block => {
+    const h = base * heightRel;
+    return { height: h, prims: [{ t: 'rule', x1: 0, x2: inner, y: h / 2, dashed }] };
   };
 
   const kit = {
-    inner,
-    base,
     /** Wrapped text across the receipt width. */
-    text(text: string, align: 'left' | 'center' = 'center', rel = 1): Block {
+    text(text: string, align: 'left' | 'center' = 'center', rel = 1, bold = false): Block {
       const size = base * rel;
       const lines = wrap(text, inner, size);
       return {
         height: lines.length * size * LINE,
         prims: lines.map((l, i) =>
-          textLine(l, 0, inner, i * size * LINE, size, align),
+          textLine(l, 0, inner, i * size * LINE, size, align, bold),
         ),
       };
     },
@@ -149,8 +192,8 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
      * that is naturally narrower keeps its width (up to half) and the other side wraps,
      * so the two columns can never overlap.
      */
-    row(left: string, right: string, rel = 1): Block {
-      const size = base * rel;
+    row(left: string, right: string, bold = false): Block {
+      const size = base;
       const gap = size;
       const lw = measure(left, size);
       const rw = measure(right, size);
@@ -171,17 +214,19 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
       return {
         height: Math.max(ls.length, rs.length) * lh,
         prims: [
-          ...ls.map((l, i) => textLine(l, 0, leftW, i * lh, size, 'left')),
+          ...ls.map((l, i) => textLine(l, 0, leftW, i * lh, size, 'left', bold)),
           ...rs.map((l, i) =>
-            textLine(l, inner - rightW, rightW, i * lh, size, 'right'),
+            textLine(l, inner - rightW, rightW, i * lh, size, 'right', bold),
           ),
         ],
       };
     },
-    rule(): Block {
-      const h = base * LINE * 0.8;
-      return { height: h, prims: [{ t: 'rule', x1: 0, x2: inner, y: h / 2 }] };
-    },
+    /** The dashed divider between sections. */
+    rule: () => line(RULE_H, true),
+    /** The thin solid line over TOTAL. */
+    solid: () => line(SOLID_H, false),
+    /** Blank space; like a divider, never at the top or foot of an A4 page. */
+    gap: (rel = GAP_H): Block => ({ height: base * rel, prims: [] }),
     image(data: Buffer): Block {
       const img = doc.openImage(data);
       const [boxW, boxH] = [inner * 0.6, 18 * MM * scale];
@@ -192,7 +237,7 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
         prims: [{ t: 'image', data, x: (inner - w) / 2, y: 0, w, h }],
       };
     },
-    /** Blocks kept together, e.g. an item's name, amount and quantity line. */
+    /** Blocks kept together, e.g. the totals. */
     stack(blocks: Block[]): Block {
       let y = 0;
       const prims: Prim[] = [];
@@ -211,6 +256,10 @@ const shift = (p: Prim, dx: number, dy: number): Prim =>
     ? { ...p, x1: p.x1 + dx, x2: p.x2 + dx, y: p.y + dy }
     : { ...p, x: p.x + dx, y: p.y + dy };
 
+/** An item as on the reference receipt: "2 x PERSONAL TRAINING @ ₹10000", or the name alone. */
+const itemLabel = (name: string, quantity: number, unitPrice: string) =>
+  quantity > 1 ? `${quantity} x ${name.toUpperCase()} @ ${unitPrice}` : name.toUpperCase();
+
 /** The receipt's content, top to bottom, in the order of the reference receipt. */
 function receiptBlocks(
   r: ReceiptDetail,
@@ -226,7 +275,7 @@ function receiptBlocks(
   const b: Block[] = [];
 
   if (logo) b.push(k.image(logo));
-  b.push(k.text(issuer.businessName, 'center', 2.1));
+  b.push(k.text(`— ${issuer.businessName} —`, 'center', TITLE, true));
   b.push(...lines(issuer.address), ...lines(issuer.phone));
   if (r.gstApplied) {
     b.push(k.text(`${issuer.gstLegalName} | GSTIN ${issuer.gstin}`));
@@ -236,40 +285,49 @@ function receiptBlocks(
     b.push(k.text(`*** VOID *** ${r.voidReason ?? ''}`, 'center', 1.2));
   }
   b.push(k.rule());
-  b.push(k.row('RECEIPT NO', r.receiptNumber));
-  b.push(k.row('DATE', IST_DATE.format(r.issuedAt)));
-  b.push(k.row('TIME', IST_TIME.format(r.issuedAt).toUpperCase()));
+  // As on the reference receipt, the receipt number is not printed (it is in the database,
+  // the PDF's file name and the Google Sheet). Printing it needs the client's approval.
+  b.push(
+    k.row(
+      `DATE: ${IST_DATE.format(r.issuedAt)}`,
+      `TIME: ${IST_TIME.format(r.issuedAt).toUpperCase()}`,
+    ),
+  );
   b.push(k.rule());
-  b.push(k.row('MEMBER', r.memberName));
-  b.push(k.row('MEMBER ID', r.memberCode ?? '-'));
-  b.push(k.row('MEMBERSHIP', r.membershipType ?? '-'));
+  b.push(k.text(`MEMBER: ${r.memberName}`, 'left'));
+  b.push(k.text(`MEMBER ID: ${r.memberCode ?? '-'}`, 'left'));
+  b.push(k.text(`MEMBERSHIP: ${r.membershipType ?? '-'}`, 'left'));
   b.push(k.rule());
-  for (const item of r.items) {
-    const tax = r.gstApplied ? ` | GST ${item.gstRate.toString()}%` : '';
+  for (const [i, item] of r.items.entries()) {
+    if (i) b.push(k.gap(ITEM_GAP));
+    const row = k.row(
+      itemLabel(item.name, item.quantity, itemMoney(item.unitPrice)),
+      itemMoney(item.amount),
+    );
     b.push(
-      k.stack([
-        k.row(item.name, money(item.amount)),
-        k.text(`${item.quantity} x ${money(item.unitPrice)}${tax}`, 'left', 0.9),
-      ]),
+      r.gstApplied
+        ? k.stack([row, k.text(`GST ${item.gstRate.toString()}%`, 'left', 0.9)])
+        : row,
     );
   }
   b.push(k.rule());
   // The totals and the payment rows are each kept on one A4 page.
   b.push(
     k.stack([
-      k.row('SUBTOTAL', money(r.subtotal)),
-      k.row('DISCOUNT', `-${money(r.discount)}`),
+      k.row('Subtotal', money(r.subtotal)),
+      k.row('Discount', `-${money(r.discount)}`),
       ...(r.gstApplied
         ? [
-            k.row('TAXABLE VALUE', money(r.taxableAmount)),
+            k.row('Taxable value', money(r.taxableAmount)),
             k.row('CGST', money(r.cgstAmount)),
             k.row('SGST', money(r.sgstAmount)),
           ]
         : []),
-      k.row('TOTAL', money(r.total), 1.3),
+      k.solid(),
+      k.row('TOTAL', money(r.total), true),
     ]),
   );
-  b.push(k.rule());
+  b.push(k.gap());
   b.push(
     k.stack([
       k.row('PAYMENT', PAYMENT_LABEL[r.paymentMethod]),
@@ -278,18 +336,18 @@ function receiptBlocks(
         : [k.row('AMOUNT PAID', money(r.amountReceived))]),
     ]),
   );
-  b.push(k.rule());
+  b.push(k.gap());
   b.push(
     k.text(
       `MEMBERSHIP VALID THRU: ${r.membershipEnd ? day(r.membershipEnd) : '-'}`,
     ),
   );
-  b.push(k.rule());
+  b.push(k.gap());
   if (r.reissuedFrom) {
     b.push(k.text(`Replaces ${r.reissuedFrom.receiptNumber}`, 'center', 0.9));
   }
   if (r.notes) b.push(k.text(`Note: ${r.notes}`, 'left', 0.9));
-  b.push(...lines(issuer.receiptFooter));
+  b.push(k.stack(lines(issuer.receiptFooter)));
   return b;
 }
 
@@ -337,7 +395,12 @@ export function layoutReceipt(
   const pages: Page[] = [];
   let page: Page | undefined;
   let y = 0;
+  /** Dividers and gaps: never at the top or the foot of a page. */
+  const isSpacer = (b: Block) => b.prims.every((p) => p.t === 'rule');
+  /** The divider or gap just placed, if the last block was one. */
+  let lastSpacer: { from: number; y: number } | undefined;
   const place = (b: Block) => {
+    lastSpacer = isSpacer(b) ? { from: page!.prims.length, y } : undefined;
     page!.prims.push(...b.prims.map((p) => shift(p, x0 + pad, y)));
     y += b.height;
     page!.paper.h = y + pad - top;
@@ -352,13 +415,23 @@ export function layoutReceipt(
     pages.push(page);
     y = top + pad;
     if (pages.length > 1) {
-      place(k.text(`${r.receiptNumber} (continued)`, 'center', 0.9));
+      const { businessName } = r.issuer as unknown as Issuer;
+      place(k.text(`${businessName} receipt (continued)`, 'center', 0.9));
       place(k.rule());
     }
   };
   open();
   for (const b of blocks) {
-    if (y + b.height > bottom) open();
+    if (y + b.height > bottom) {
+      // No divider at the foot of a page, nor a second one under the continuation line.
+      if (lastSpacer) {
+        page!.prims.splice(lastSpacer.from);
+        y = lastSpacer.y;
+        page!.paper.h = y + pad - top;
+      }
+      open();
+      if (isSpacer(b)) continue;
+    }
     place(b);
   }
   return pages;
@@ -384,27 +457,32 @@ export function renderReceiptPdf(
       doc.addPage({ size: [page.width, page.height], margin: 0 });
       const { x, y, w, h } = page.paper;
       doc.rect(x, y, w, h).fill(PAPER);
-      doc.fillColor(INK).strokeColor(INK).lineWidth(0.6);
+      doc.fillColor(INK).strokeColor(INK);
       for (const p of page.prims) {
         if (p.t === 'rule') {
-          doc
-            .moveTo(p.x1, p.y)
-            .lineTo(p.x2, p.y)
-            .dash(2, { space: 2 })
-            .stroke()
-            .undash();
+          doc.lineWidth(0.6).moveTo(p.x1, p.y).lineTo(p.x2, p.y);
+          if (p.dashed) doc.dash(2, { space: 2 }).stroke().undash();
+          else doc.stroke();
         } else if (p.t === 'image') {
           doc.image(p.data, p.x, p.y, { width: p.w, height: p.h });
         } else {
+          const runs = fontRuns(p.text);
+          // Tamil and Malayalam glyphs are reordered and merged by shaping, so viewers cannot
+          // rebuild the text from them: give such lines their text as typed, for copy and search.
+          const actual = runs.some((run) => SHAPED_SCRIPTS.has(run.font.key));
+          if (actual) doc.markContent('Span', { actual: p.text });
+          if (p.bold) doc.lineWidth(p.size * BOLD_STROKE);
           let cx = p.x;
-          for (const run of fontRuns(p.text)) {
+          for (const run of runs) {
             doc.font(run.font.key).fontSize(p.size);
             doc.text(run.text, cx, p.y, {
               lineBreak: false,
               baseline: 'alphabetic',
+              ...(p.bold && { fill: true, stroke: true }),
             });
             cx += doc.widthOfString(run.text);
           }
+          if (actual) doc.endMarkedContent();
         }
       }
     }

@@ -20,6 +20,7 @@ import {
 import { PaymentMethod, ReceiptStatus } from '../generated/prisma/enums.js';
 import { MONEY_PATTERN } from '../common/money.js';
 import { PHONE_PATTERN } from '../settings/settings.controller.js';
+import { ReceiptText } from './receipt-fonts.js';
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const MONEY_MESSAGE = {
@@ -33,14 +34,14 @@ export class ReceiptLineDto {
 
 /** Prices and totals are never accepted from the client: only item ids and quantities. */
 export class CreateReceiptDto {
-  @IsString() @Length(1, 120) memberName: string;
-  @IsOptional() @IsString() @Length(1, 40) memberCode?: string;
+  @IsString() @Length(1, 120) @ReceiptText() memberName: string;
+  @IsOptional() @IsString() @Length(1, 40) @ReceiptText() memberCode?: string;
   @IsOptional()
   @Matches(PHONE_PATTERN, {
     message: 'memberPhone must be 10-13 digits, optionally starting with +',
   })
   memberPhone?: string;
-  @IsOptional() @IsString() @Length(1, 60) membershipType?: string;
+  @IsOptional() @IsString() @Length(1, 60) @ReceiptText() membershipType?: string;
   /** India calendar date, YYYY-MM-DD. */
   @IsOptional()
   @Matches(DATE_ONLY)
@@ -63,7 +64,7 @@ export class CreateReceiptDto {
   @IsEnum(PaymentMethod) paymentMethod: PaymentMethod;
   /** Defaults to the total. Must be at least the total; only cash may include change. */
   @IsOptional() @Matches(MONEY_PATTERN, MONEY_MESSAGE) amountReceived?: string;
-  @IsOptional() @IsString() @MaxLength(300) notes?: string;
+  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) notes?: string;
   /** `quoteHash` of the quote the user confirmed; saving fails with 409 if it is no longer current. */
   @Matches(/^[0-9a-f]{64}$/, {
     message: 'quoteHash must be the quoteHash of a current quote',
@@ -78,12 +79,12 @@ export class QuoteReceiptDto extends PickType(CreateReceiptDto, [
 ] as const) {}
 
 export class VoidReceiptDto {
-  @IsString() @Length(3, 300) reason: string;
+  @IsString() @Length(3, 300) @ReceiptText() reason: string;
 }
 
 /** The corrected receipt plus the reason the original is being voided. */
 export class ReissueReceiptDto extends CreateReceiptDto {
-  @IsString() @Length(3, 300) reason: string;
+  @IsString() @Length(3, 300) @ReceiptText() reason: string;
 }
 
 export class ListReceiptsQuery {
@@ -92,7 +93,11 @@ export class ListReceiptsQuery {
   /** India calendar date, inclusive. */
   @IsOptional() @Matches(DATE_ONLY) @IsISO8601({ strict: true }) to?: string;
   /** Receipt number, member name, member ID or phone. */
-  @IsOptional() @IsString() @MaxLength(60) q?: string;
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  @Matches(/^\P{Cc}*$/u, { message: 'q must not contain control characters' })
+  q?: string;
   @IsOptional() @IsEnum(ReceiptStatus) status?: ReceiptStatus;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page: number = 1;
   @IsOptional()

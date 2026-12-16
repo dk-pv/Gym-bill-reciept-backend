@@ -10,6 +10,7 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { ValidateBy } from 'class-validator';
 import { create, type Font } from 'fontkit';
 
 /**
@@ -94,6 +95,40 @@ export function fontRuns(text: string): FontRun[] {
   }
   return runs;
 }
+
+/** Control characters (NUL breaks PostgreSQL) and the bidi overrides that can make text read backwards. */
+const CONTROL = /[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu;
+const codePoint = (ch: string) =>
+  `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+
+/** Why text cannot be stored and printed on a receipt, or undefined when it can. */
+export function receiptTextProblem(value: unknown, multiline = false) {
+  if (typeof value !== 'string') return 'must be text';
+  if (!/\S/.test(value)) return 'must not be blank';
+  const control = [...new Set(value.match(CONTROL))].filter(
+    (ch) => !(multiline && ch === '\n'),
+  );
+  if (control.length)
+    return `must not contain ${multiline ? 'control characters other than line breaks' : 'line breaks or control characters'} (${control.map(codePoint).join(' ')})`;
+  const missing = unsupportedCharacters(value);
+  if (missing.length)
+    return `contains characters the receipt cannot print: ${missing.join(' ')}`;
+  return undefined;
+}
+
+/**
+ * Validates text that is stored and printed: not blank, no control characters (line breaks
+ * only when `multiline`), and every character drawable by the receipt fonts.
+ */
+export const ReceiptText = (multiline = false) =>
+  ValidateBy({
+    name: 'receiptText',
+    validator: {
+      validate: (value) => !receiptTextProblem(value, multiline),
+      defaultMessage: (args) =>
+        `${args?.property} ${receiptTextProblem(args?.value, multiline)}`,
+    },
+  });
 
 /** Characters no receipt font can draw (they would print as empty boxes). */
 export function unsupportedCharacters(text: string): string[] {

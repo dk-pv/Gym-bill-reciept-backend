@@ -125,6 +125,14 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     google.rows.filter((r) => r[0] === receiptNumber);
   const syncOf = (receiptId: string) =>
     prisma.sheetSync.findUniqueOrThrow({ where: { receiptId } });
+  /** The receipt's Sheets status as the history list reports it. */
+  async function listed(r: { id: string; receiptNumber: string }) {
+    const res = await agent
+      .get('/api/v1/receipts')
+      .query({ q: r.receiptNumber })
+      .expect(200);
+    return res.body.data.find((x: { id: string }) => x.id === r.id).sheetStatus;
+  }
   async function issue(memberName = 'Sheets Member') {
     const body = {
       memberName,
@@ -200,8 +208,11 @@ describe('Google Sheets history (e2e, fake Google)', () => {
       'ISSUED',
     ]);
     expect(await syncOf(r.id)).toMatchObject({ status: 'SYNCED', lastError: null });
+    expect((await agent.get('/api/v1/sheets/status').expect(200)).body).toMatchObject({ state: 'connected', pending: 0, failed: 0, lastSyncedAt: expect.any(String) });
     const detail = await agent.get(`/api/v1/receipts/${r.id}`).expect(200);
     expect(detail.body.sheetSync.status).toBe('SYNCED');
+    expect(detail.body.sheetStatus).toBe('SYNCED');
+    expect(await listed(r)).toBe('SYNCED');
   });
 
   it('2-3. saves receipts while Google is unreachable, then catches up', async () => {
@@ -215,6 +226,8 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     expect(waiting.lastError).toContain('unreachable');
     expect(waiting.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
     expect(rowsFor(r.receiptNumber)).toHaveLength(0);
+    expect((await agent.get('/api/v1/sheets/status').expect(200)).body).toMatchObject({ state: 'google_unavailable', lastError: expect.stringContaining('unreachable') });
+    expect(await listed(r)).toBe('PENDING');
 
     google.mode = 'ok';
     await sheets.drain(); // still backing off: nothing happens yet
@@ -223,6 +236,7 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     await sheets.drain();
     expect(await syncOf(r.id)).toMatchObject({ status: 'SYNCED', attempts: 0 });
     expect(rowsFor(r.receiptNumber)).toHaveLength(1);
+    expect(await listed(r)).toBe('SYNCED');
   });
 
   it('4. syncing the same receipt again and again keeps exactly one row', async () => {
@@ -263,11 +277,12 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     expect(failed.status).toBe('FAILED');
     expect(failed.lastError).toContain('invalid_grant');
     const status = await agent.get('/api/v1/sheets/status').expect(200);
-    expect(status.body).toMatchObject({ configured: true, problem: null });
+    expect(status.body).toMatchObject({ state: 'failed', configured: true, problem: null });
     expect(status.body.failed).toBeGreaterThanOrEqual(1);
+    expect(await listed(r)).toBe('FAILED');
     // The receipt itself is untouched.
     const saved = await agent.get(`/api/v1/receipts/${r.id}`).expect(200);
-    expect(saved.body).toMatchObject({ status: 'ISSUED', total: '1900' });
+    expect(saved.body).toMatchObject({ status: 'ISSUED', total: '1900', sheetStatus: 'FAILED' });
 
     google.mode = 'ok'; // credentials fixed
     expect((await retry()).body.requeued).toBeGreaterThanOrEqual(1);
@@ -312,7 +327,7 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     expect(await syncOf(r.id)).toMatchObject({ status: 'SYNCED', revision: 2 });
   });
 
-  it('reports a broken key file without echoing its contents, and never throws', () => {
+  it('reports a broken key file without echoing its contents, and never throws', async () => {
     const bad = join(dir, 'broken.json');
     writeFileSync(bad, '-----BEGIN PRIVATE KEY-----\nMIIsecretmaterial\n');
     const service = new SheetsSyncService(prisma, {
@@ -323,5 +338,6 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     expect(service.configured).toBe(false);
     expect(service.problem).toContain('cannot read a JSON key');
     expect(service.problem).not.toContain('secret');
+    expect(await service.status()).toMatchObject({ state: 'not_configured', configured: false });
   });
 });

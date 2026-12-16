@@ -1,6 +1,11 @@
+import { inflateSync } from 'node:zlib';
 import { Decimal } from '../common/money.js';
-import { fontRuns, unsupportedCharacters } from './receipt-fonts.js';
-import { layoutReceipt, renderReceiptPdf, type Page } from './receipt-pdf.js';
+import {
+  fontRuns,
+  receiptTextProblem,
+  unsupportedCharacters,
+} from './receipt-fonts.js';
+import { layoutReceipt, renderReceiptPdf, type Page, type Prim } from './receipt-pdf.js';
 import type { ReceiptDetail } from './receipts.service.js';
 
 const D = (v: string | number) => new Decimal(v);
@@ -111,31 +116,55 @@ describe('receipt PDF layout', () => {
     expect(pages.length).toBeGreaterThan(1);
     expectClean(pages);
     for (const it of items) {
-      const holding = pages.filter((p) =>
-        texts(p).some((t) => t.text === `${it.quantity} x ₹1,499.50`),
-      );
-      expect(holding.length).toBeGreaterThan(0);
-      // The item's name, amount and quantity line are on one page.
-      const page = pages.find((p) =>
-        texts(p).some((t) => t.text.startsWith(`Line item number ${it.lineNo} `)),
-      )!;
-      expect(texts(page).some((t) => t.text === '₹4,498.50')).toBe(true);
+      // The item's whole label, wrapped over lines, and its amount are on one page.
+      const label = `3 x LINE ITEM NUMBER ${it.lineNo} WITH A FAIRLY LONG DESCRIPTION @ ₹1499.50 ₹4498.50`;
+      expect(
+        pages.some((p) => texts(p).map((t) => t.text).join(' ').includes(label)),
+        label,
+      ).toBe(true);
     }
-    expect(texts(pages[1])[0].text).toBe('BNB/26-27/00042 (continued)');
+    expect(texts(pages[1])[0].text).toBe('BAR N BOX receipt (continued)');
     expect(texts(pages.at(-1)!).some((t) => t.text === 'TOTAL')).toBe(true);
   });
 
-  it('never splits the totals or the payment rows across A4 pages', () => {
+  it('keeps related rows together and never strands a divider on A4', () => {
     const together = (pages: Page[], labels: string[]) =>
       new Set(labels.map((l) => pages.findIndex((p) => texts(p).some((t) => t.text === l)))).size === 1;
-    // Every length from 1 to 50 items, so some page break falls inside each group if it can.
+    const top = (p: Page) => [...p.prims].sort((a, b) => a.y - b.y);
+    // Every length from 1 to 50 items, so a page break falls at each point it can.
     for (let n = 1; n <= 50; n++) {
       const items = Array.from({ length: n }, (_, i) => item(i + 1, `Item ${i + 1}`));
       const pages = layoutReceipt(receipt({ items }), 'a4');
-      expect(together(pages, ['SUBTOTAL', 'DISCOUNT', 'TOTAL']), `${n} items: totals split`).toBe(true);
+      expect(together(pages, ['Subtotal', 'Discount', 'TOTAL']), `${n} items: totals split`).toBe(true);
       expect(together(pages, ['PAYMENT', 'CASH', 'CHANGE']), `${n} items: payment split`).toBe(true);
+      expect(together(pages, ['KEEP PUSHING YOUR LIMITS!', 'www.barnbox.com']), `${n} items: footer split`).toBe(true);
+      for (const [i, page] of pages.entries()) {
+        const prims = top(page);
+        expect(prims.at(-1)!.t, `${n} items: page ${i + 1} ends with a divider`).not.toBe('rule');
+        // A continued page: its heading, one divider, then content.
+        if (i) expect(prims.slice(0, 3).map((x) => x.t), `${n} items: page ${i + 1}`).toEqual(['text', 'rule', 'text']);
+      }
     }
   }, 30_000); // 50 layouts with font shaping
+
+  it('breaks a long member ID after its dashes, and keeps all of it', () => {
+    /** The "MEMBER ID: …" lines, and the ID they spell. */
+    const idLines = (memberCode: string) => {
+      const page = layoutReceipt(receipt({ memberCode }), 'thermal')[0];
+      expectClean([page]);
+      const lines = texts(page).map((t) => t.text);
+      const from = lines.findIndex((l) => l.startsWith('MEMBER ID:'));
+      const own = lines.slice(from, lines.findIndex((l) => l.startsWith('MEMBERSHIP:')));
+      return { own, id: own.join('').replace(/^MEMBER ID: ?/, '') };
+    };
+    const dashed = idLines('BNB-SALEM-2026-MEMBER-000012345-EVENING');
+    expect(dashed.id).toBe('BNB-SALEM-2026-MEMBER-000012345-EVENING');
+    expect(dashed.own.length).toBeGreaterThan(1);
+    for (const line of dashed.own.slice(0, -1)) expect(line, line).toMatch(/[-:]$/);
+    // No separator at all: it still wraps (between characters) and nothing is lost.
+    const digits = '1234567890'.repeat(4);
+    expect(idLines(digits).id).toBe(digits);
+  });
 
   it('keeps the 80 mm receipt on one page however long it is', () => {
     const items = Array.from({ length: 50 }, (_, i) => item(i + 1, `Item ${i}`));
@@ -148,26 +177,27 @@ describe('receipt PDF layout', () => {
   it('prints the reference receipt lines in order', () => {
     const lines = texts(layoutReceipt(receipt(), 'thermal')[0]).map((t) => t.text);
     const order = [
-      'BAR N BOX',
+      '— BAR N BOX —',
       '506, Cyclekaravattam, Meyyanur,',
       'Salem, Tamil Nadu - 636004.',
       '(+91) 96457 84580',
-      'RECEIPT NO',
-      'DATE',
-      '15/12/2026',
-      'TIME',
-      '06:45 PM',
-      'MEMBER',
-      'MEMBER ID',
-      'MEMBERSHIP',
-      'Monthly membership',
-      'SUBTOTAL',
-      'DISCOUNT',
+      'DATE: 15/12/2026',
+      'TIME: 06:45:00 PM',
+      'MEMBER: Asha Menon',
+      'MEMBER ID: BNB-0142',
+      'MEMBERSHIP: Monthly',
+      'MONTHLY MEMBERSHIP',
+      '₹1500',
+      'Subtotal',
+      'Discount',
       '-₹0.00',
       'TOTAL',
+      '₹1500.00',
       'PAYMENT',
       'CASH',
+      '₹2000.00',
       'CHANGE',
+      '₹500.00',
       'MEMBERSHIP VALID THRU: 14/01/2027',
       'KEEP PUSHING YOUR LIMITS!',
       'www.barnbox.com',
@@ -178,6 +208,56 @@ describe('receipt PDF layout', () => {
       expect(next, `${line} after ${lines[at]}`).toBeGreaterThan(at);
       at = next;
     }
+    // Not printed, as on the reference receipt: it stays in the database, file name and Sheet.
+    expect(lines.filter((l) => l.includes('BNB/26-27/00042'))).toEqual([]);
+  });
+
+  it('draws the reference receipt: dividers, the solid line over a bold TOTAL, item quantities', () => {
+    const page = layoutReceipt(
+      receipt({
+        items: [item(1, 'Annual membership', '20000', 1), item(2, 'Personal training', '10000', 2)],
+      }),
+      'thermal',
+    )[0];
+    const lines = texts(page);
+    // Item prices in whole rupees, as on the reference; a long line wraps instead of being cut with "...".
+    const text = lines.map((t) => t.text).join(' ');
+    expect(text).toContain('ANNUAL MEMBERSHIP ₹20000 ');
+    expect(text).toContain('2 x PERSONAL TRAINING @ ₹10000 ₹20000 ');
+    expect(lines.filter((t) => t.bold).map((t) => t.text)).toEqual(['— BAR N BOX —', 'TOTAL', '₹1500.00']);
+    const rules = page.prims.filter((p): p is Extract<Prim, { t: 'rule' }> => p.t === 'rule');
+    // Under the header, the date, the member and the items; then one solid line, over TOTAL.
+    expect(rules.map((p) => p.dashed)).toEqual([true, true, true, true, false]);
+    const total = lines.find((t) => t.text === 'TOTAL')!;
+    expect(rules[4].y).toBeLessThan(total.y);
+    expect(lines.find((t) => t.text === 'Discount')!.y).toBeLessThan(rules[4].y);
+    expect(page.width).toBeCloseTo(226.77, 1); // 80 mm
+    expect(Math.min(...lines.map((t) => t.x))).toBeCloseTo(5.5 * (72 / 25.4), 1); // 5.5 mm margin
+  });
+
+  it('gives Tamil and Malayalam lines their typed text, so they copy correctly', async () => {
+    const r = receipt({ memberName: 'அருண் குமார்', membershipType: 'പ്രതിമാസം' });
+    const pdf = await renderReceiptPdf(r, 'thermal');
+    const content = [...pdf.toString('latin1').matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)]
+      .map((m) => {
+        try {
+          return inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1');
+        } catch {
+          return '';
+        }
+      })
+      .join('');
+    // How pdfkit writes a text string: UTF-16BE with a byte-order mark, with ( ) \ escaped.
+    const pdfString = (t: string) => {
+      const b = Buffer.from(`\ufeff${t}`, 'utf16le').swap16();
+      const esc: Record<string, string> = { '\n': 'n', '\r': 'r', '\t': 't', '\b': 'b', '\f': 'f' };
+      return b.toString('latin1').replace(/[()\\\n\r\t\b\f]/g, (c) => `\\${esc[c] ?? c}`);
+    };
+    // Only those two lines: Latin text already copies correctly without it.
+    expect(content.match(/\/Span <<\n\/ActualText \(/g)?.length).toBe(2);
+    expect(content).toContain(`/ActualText (${pdfString('MEMBER: அருண் குமார்')})`);
+    expect(content).toContain(`/ActualText (${pdfString('MEMBERSHIP: പ്രതിമാസം')})`);
+    expect(content).not.toContain(`/ActualText (${pdfString('MEMBER ID: BNB-0142')})`);
   });
 
   it('renders a valid PDF with the fonts embedded', async () => {
@@ -199,6 +279,17 @@ describe('receipt fonts', () => {
 
   it('reports characters no font can draw', () => {
     expect(unsupportedCharacters('Ravi 💪 健')).toEqual(['💪', '健']);
+  });
+
+  it('accepts receipt text, and refuses blank, control and bidi-override characters', () => {
+    expect(receiptTextProblem('அருண் / അരുൺ / José ₹')).toBeUndefined();
+    expect(receiptTextProblem('ന്\u200dX')).toBeUndefined(); // ZWJ: Malayalam chillu
+    expect(receiptTextProblem('  ')).toBe('must not be blank');
+    expect(receiptTextProblem('Arun\u0000Kumar')).toContain('U+0000');
+    expect(receiptTextProblem('Arun\u202eKumar')).toContain('U+202E');
+    expect(receiptTextProblem('Line 1\nLine 2')).toContain('U+000A');
+    expect(receiptTextProblem('Line 1\nLine 2', true)).toBeUndefined();
+    expect(receiptTextProblem('Ravi 💪')).toContain('cannot print: 💪');
   });
 
   it('keeps Indic vowel signs and joiners with their letter', () => {

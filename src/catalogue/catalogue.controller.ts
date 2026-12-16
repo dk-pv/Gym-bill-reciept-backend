@@ -22,13 +22,14 @@ import {
   MaxLength,
 } from 'class-validator';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
-import { unsupportedCharacters } from '../receipts/receipt-fonts.js';
+import { ReceiptText } from '../receipts/receipt-fonts.js';
 import { MONEY_PATTERN, RATE_PATTERN } from '../common/money.js';
 
 class CreateCatalogueItemDto {
   /** Shown on receipts; unique across the catalogue. */
-  @IsString() @Length(1, 120) name: string;
-  @IsOptional() @IsString() @MaxLength(300) description?: string;
+  /** Printed on receipts, so it must be drawable by the receipt fonts. */
+  @IsString() @Length(1, 120) @ReceiptText() name: string;
+  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) description?: string;
   /** Rupees as a string, e.g. "1499" or "1499.50". */
   @Matches(MONEY_PATTERN, {
     message: 'price must be an amount like "1499" or "1499.50"',
@@ -47,16 +48,6 @@ class CreateCatalogueItemDto {
 
 class UpdateCatalogueItemDto extends PartialType(CreateCatalogueItemDto) {}
 
-/** Item names are printed on receipts, so they must be drawable by the receipt fonts. */
-function assertPrintableName(name: string | undefined) {
-  const missing = name ? unsupportedCharacters(name) : [];
-  if (missing.length) {
-    throw new BadRequestException(
-      `name contains characters the receipt cannot print: ${missing.join(' ')}`,
-    );
-  }
-}
-
 @ApiTags('catalogue')
 @Controller('catalogue')
 export class CatalogueController {
@@ -73,7 +64,6 @@ export class CatalogueController {
 
   @Post()
   async create(@Body() dto: CreateCatalogueItemDto) {
-    assertPrintableName(dto.name);
     try {
       return await this.prisma.catalogueItem.create({ data: dto });
     } catch (e) {
@@ -97,7 +87,6 @@ export class CatalogueController {
     if (cleared.length) {
       throw new BadRequestException(`${cleared.join(', ')} cannot be null`);
     }
-    assertPrintableName(dto.name);
     try {
       return await this.prisma.catalogueItem.update({
         where: { id },
