@@ -110,6 +110,8 @@ To correct an older receipt (void it and issue a corrected one), open `http://lo
 
 Price changes apply to new receipts only. A change while a receipt is being confirmed is caught: the dialog shows the old and new total and asks again.
 
+**Temporary test items.** Items whose names start with `TEST - ` carry dummy prices, for trying the app before the real price list exists. While any of them is active, the API refuses every new receipt and every reissue (`409`, "Receipts cannot be saved yet: …"), whichever items the receipt uses; quotes, PDFs and the history still work. To start real billing, add the real items and prices, then retire each `TEST - ` item with `{"active":false}` as above. The check is in `src/receipts/receipts.service.ts` (`refuseWhileTemporaryItems`).
+
 ## Running
 
 ```bash
@@ -149,8 +151,8 @@ Requests that change data (`POST`, `PUT`, `PATCH`, `DELETE`) must send the heade
 | PATCH | `/catalogue/:id` | Partial update. Items are deactivated, never deleted. |
 | POST | `/receipts/quote` | Everything the preview shows (totals, lines, business details) and its `quoteHash`; saves nothing |
 | POST | `/receipts` | Issue a receipt. Requires the `Idempotency-Key` header (8-100 of `A-Z a-z 0-9 _ -`) and the confirmed quote's `quoteHash`. If the totals no longer match it, returns 409 with the new `quote` and saves nothing. |
-| GET | `/receipts` | Query: `from` and `to` (YYYY-MM-DD, IST), `q` (number, name, phone or member ID), `status`, `page`, `pageSize` |
-| GET | `/receipts/:id` | Full receipt with its lines |
+| GET | `/receipts` | Query: `from` and `to` (YYYY-MM-DD, IST), `q` (number, name, phone or member ID), `status`, `page`, `pageSize`. Each row has `sheetStatus` (see [Google Sheets](docs/GOOGLE-SHEETS.md)). |
+| GET | `/receipts/:id` | Full receipt with its lines, its `sheetSync` queue row and `sheetStatus` |
 | GET | `/receipts/:id/pdf` | `?format=thermal` (the default: 80 mm wide, cut to the content) or `a4` |
 | POST | `/receipts/:id/void` | `{reason}`. Returns 409 if the receipt is already void. |
 | POST | `/receipts/:id/reissue` | The create body plus `reason`. Voids the original and issues the corrected receipt in one transaction. `Idempotency-Key` is required. |

@@ -391,6 +391,42 @@ describe('Billing (e2e)', () => {
         .expect(400); // no Idempotency-Key
     });
 
+    it('refuses every new receipt while a temporary "TEST - " item is active', async () => {
+      const ok = await issue(simpleReceipt()).expect(201);
+      const before = await prisma.receipt.count();
+      const temp = await addItem({ name: 'TEST - Monthly', price: '1' });
+      try {
+        const refused = async (res: Promise<request.Response>) => {
+          const r = await res;
+          expect(r.status, JSON.stringify(r.body)).toBe(409);
+          expect(r.body.message).toMatch(/1 active temporary test item .*"TEST - "/);
+        };
+        // Only real items, the test item, a reissue, and a direct call that skips the quote
+        // (a well-formed but made-up hash): all refused, and nothing is saved or voided.
+        await refused(issue(simpleReceipt()));
+        await refused(issue(simpleReceipt({ items: [{ catalogueItemId: temp.id, quantity: 1 }] })));
+        await refused(reissue(ok.body.id, { ...simpleReceipt(), reason: 'Wrong plan' }));
+        await refused(
+          agent
+            .post('/api/v1/receipts')
+            .set(CSRF)
+            .set('Idempotency-Key', key())
+            .send({ ...simpleReceipt(), quoteHash: '0'.repeat(64) }),
+        );
+        expect(await prisma.receipt.count()).toBe(before);
+        expect((await agent.get(`/api/v1/receipts/${ok.body.id}`).expect(200)).body.status).toBe('ISSUED');
+        // The editor can still show totals.
+        await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: simpleReceipt().items }).expect(200);
+      } finally {
+        // Retired (deactivated), it no longer blocks.
+        await agent.patch(`/api/v1/catalogue/${temp.id}`).set(CSRF).send({ active: false }).expect(200);
+      }
+      // Numbering has no gap.
+      const next = await issue(simpleReceipt()).expect(201);
+      const seq = (n: string) => Number(n.split('/').at(-1));
+      expect(seq(next.body.receiptNumber)).toBe(seq(ok.body.receiptNumber) + 1);
+    });
+
     it('computes cash change and a 100% discount', async () => {
       const change = await issue(
         simpleReceipt({ amountReceived: '2000' }),

@@ -67,6 +67,12 @@ const toIssuer = (settings: GymSettings): Issuer => ({
 
 const COUNTERS = Prisma.raw(`"${DB_SCHEMA}"."receipt_counters"`);
 
+/**
+ * Catalogue items with dummy prices, for trying the app before the real price list exists.
+ * While any of them is active, no receipt can be issued (backend README, "Items and prices").
+ */
+const TEMPORARY_ITEM_PREFIX = 'TEST - ';
+
 /** Queues a receipt for the Google Sheets history again (after a void). */
 const requeueSheet = (receiptId: string) => ({
   where: { receiptId },
@@ -158,6 +164,7 @@ export class ReceiptsService {
     try {
       const receipt = await this.prisma.$transaction(
         async (tx) => {
+          await this.refuseWhileTemporaryItems(tx);
           const { quote, settings, lines, calc } = await this.buildQuote(
             tx,
             dto,
@@ -367,6 +374,20 @@ export class ReceiptsService {
     }
     const { idempotencyKey: _k, requestHash: _h, ...receipt } = existing;
     return receipt;
+  }
+
+  /** No real receipt while the catalogue still has active items with dummy prices. */
+  private async refuseWhileTemporaryItems(db: Db) {
+    const temporary = await db.catalogueItem.count({
+      where: { active: true, name: { startsWith: TEMPORARY_ITEM_PREFIX } },
+    });
+    if (temporary) {
+      throw new ConflictException(
+        `Receipts cannot be saved yet: the catalogue still has ${temporary} active temporary test item${temporary === 1 ? '' : 's'} ` +
+          `(names starting "${TEMPORARY_ITEM_PREFIX}") with dummy prices. Add the real BAR N BOX items and prices, ` +
+          'then deactivate the temporary items.',
+      );
+    }
   }
 
   private async requireSettings(db: Db) {

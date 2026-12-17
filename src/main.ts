@@ -30,4 +30,6 @@ if (config.swaggerEnabled) {
   SwaggerModule.setup('api/docs', app, document);
 }
 
-await app.listen(config.port, config.host);
+// Bind to 0.0.0.0 on the host-assigned PORT (falling back to 4000 locally) so cloud hosts like Render detect the open port.
+const port = Number(process.env.PORT) || 4000;
+await app.listen(port, '0.0.0.0');

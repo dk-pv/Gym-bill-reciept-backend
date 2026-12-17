@@ -28,6 +28,7 @@ Row 1 is written automatically when column A is empty:
 - The API sends queued receipts right after each save and checks the queue every 60 seconds.
 - A receipt's row is found by its receipt number in column A. Retries and voids **update** that row; they never add a second one.
 - Status per receipt: `PENDING` (waiting), `SYNCED`, or `FAILED`.
+  - The API returns it as `sheetStatus` on every receipt in `GET /receipts` and on `GET /receipts/:id`: `SYNCED`, `PENDING`, `FAILED`, or `NOT_CONFIGURED` for a copy not yet made while Sheets is not set up (instead of a misleading `PENDING`), or `null` for a receipt saved before Sheets sync existed. The Recent receipts list shows it as a badge on each row.
   - Temporary problems (no internet, Google errors, rate limits): it stays `PENDING` and retries after 30 s, 1 min, 2 min, … up to once an hour, for as long as it takes.
   - Problems that need a person (wrong sheet ID, sheet not shared with the service account, revoked key, missing tab): `FAILED` with the reason.
 - The header chip shows the state. Hover it for details or the last error.

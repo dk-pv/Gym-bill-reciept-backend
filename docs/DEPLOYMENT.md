@@ -210,13 +210,13 @@ Notes:
 - [ ] Dedicated Neon database created; `.env` updated; `db:migrate:status` checked; migration applied (§2).
 - [ ] `gym_billing_app` role created and used in `DATABASE_URL` (§7).
 - [ ] API environment set (§3); the web app built with the right `NEXT_PUBLIC_API_URL`.
-- [ ] Items and prices entered; logo uploaded through the API if the client wants one.
+- [ ] Items and prices entered, and every `TEST - ` item retired (`active: false`): until then the API refuses to save any receipt. Logo uploaded through the API if the client wants one.
 - [ ] Mixcase licensed and installed, or the Noto Sans substitute accepted in writing ([FONTS.md](FONTS.md)).
 - [ ] Google Sheet shared with the service account; header chip shows "Sheets: up to date" after a test receipt ([GOOGLE-SHEETS.md](GOOGLE-SHEETS.md)).
 - [ ] Smoke check:
   - issue a test receipt (live preview, then Save and confirm)
-  - open the 80 mm and A4 PDFs
-  - print on the real 80 mm printer; set the "80 mm printer adjustment" offset if the left edge is cut
+  - open the 80 mm PDF
+  - print on the real 80 mm printer; if the left edge is cut, set the printout offset (`gym-billing-system/README.md`, *Printing*)
   - share it on WhatsApp from the front-desk PC and from a phone
   - void the test receipt and check its row in the sheet says VOID
 - [ ] Backups scheduled; one restore tested.
