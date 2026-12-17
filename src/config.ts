@@ -25,9 +25,13 @@ export class AppConfig {
   /**
    * Host names the API answers to. Anything else is refused, so a website that points
    * its own domain at 127.0.0.1 (DNS rebinding) cannot read receipts.
+   * On Render, RENDER_EXTERNAL_HOSTNAME is allowed automatically unless ALLOWED_HOSTS overrides it.
    */
   readonly allowedHosts = list(
-    process.env.ALLOWED_HOSTS ?? 'localhost,127.0.0.1',
+    process.env.ALLOWED_HOSTS?.trim() ||
+      ['localhost', '127.0.0.1', process.env.RENDER_EXTERNAL_HOSTNAME?.trim()]
+        .filter(Boolean)
+        .join(','),
   ).map((h) => h.toLowerCase());
   /** Pooled Neon endpoint; migrations use DATABASE_URL_UNPOOLED via prisma.config.ts. */
   readonly databaseUrl = required('DATABASE_URL');

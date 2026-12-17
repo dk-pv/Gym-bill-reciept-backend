@@ -19,6 +19,16 @@ export function configureApp(app: NestExpressApplication) {
   const config = app.get(AppConfig);
   app.setGlobalPrefix('api/v1');
   app.set('trust proxy', config.trustProxy);
+  // Apply CORS and security headers before host validation so browser responses (including
+  // preflights and 421/4xx errors) still carry CORS headers for approved origins.
+  app.enableCors({
+    origin: config.corsOrigins,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+    allowedHeaders: ['Content-Type', 'Idempotency-Key', CSRF_HEADER],
+    exposedHeaders: ['Content-Disposition'],
+    maxAge: 600,
+  });
+  app.use(helmet());
   // Refuse requests for any other host name (DNS rebinding: a website pointing its own
   // domain at 127.0.0.1 would otherwise be "same-origin" with the API and read receipts).
   app.use(
@@ -35,7 +45,6 @@ export function configureApp(app: NestExpressApplication) {
       res.status(421).json({ statusCode: 421, message: 'Unknown host' });
     },
   );
-  app.use(helmet());
   // JSON everywhere, raw bytes only for logo images; no form-encoded bodies.
   app.useBodyParser('json', { limit: JSON_LIMIT });
   app.useBodyParser('raw', { type: LOGO_TYPES, limit: LOGO_LIMIT });
@@ -50,13 +59,6 @@ export function configureApp(app: NestExpressApplication) {
       next();
     },
   );
-  app.enableCors({
-    origin: config.corsOrigins,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-    allowedHeaders: ['Content-Type', 'Idempotency-Key', CSRF_HEADER],
-    exposedHeaders: ['Content-Disposition'],
-    maxAge: 600,
-  });
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
