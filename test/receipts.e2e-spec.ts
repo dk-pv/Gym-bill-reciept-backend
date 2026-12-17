@@ -516,6 +516,57 @@ describe('Billing (e2e)', () => {
       expect(await prisma.receipt.count()).toBe(before);
       expect(await prisma.receiptCounter.findMany()).toEqual(counters);
     });
+
+    it('renders an 80 mm PDF for an unsaved draft without saving or consuming a receipt number', async () => {
+      const before = await prisma.receipt.count();
+      const counters = await prisma.receiptCounter.findMany();
+      const temp = await addItem({ name: 'TEST - Draft Check', price: '500' });
+      try {
+        const res = await agent
+          .post('/api/v1/receipts/preview-pdf?format=thermal')
+          .set(CSRF)
+          .send({
+            memberName: 'Draft Member',
+            items: [{ catalogueItemId: temp.id, quantity: 2 }],
+            paymentMethod: 'CASH',
+            amountReceived: '1000',
+          })
+          .buffer(true)
+          .parse(binary)
+          .expect(200);
+        expect(res.headers['content-type']).toBe('application/pdf');
+        expect(res.headers['content-disposition']).toContain('BAR-N-BOX-Draft-Receipt.pdf');
+        expect((res.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+        // No database row and no counter increment.
+        expect(await prisma.receipt.count()).toBe(before);
+        expect(await prisma.receiptCounter.findMany()).toEqual(counters);
+        // Missing CSRF or insufficient cash is still refused.
+        await agent
+          .post('/api/v1/receipts/preview-pdf')
+          .send({ items: [{ catalogueItemId: temp.id, quantity: 1 }], paymentMethod: 'CASH' })
+          .expect(403);
+        await agent
+          .post('/api/v1/receipts/preview-pdf')
+          .set(CSRF)
+          .send({
+            items: [{ catalogueItemId: temp.id, quantity: 1 }],
+            paymentMethod: 'CASH',
+            amountReceived: '100',
+          })
+          .expect(400);
+      } finally {
+        await agent
+          .patch(`/api/v1/catalogue/${temp.id}`)
+          .set(CSRF)
+          .send({ active: false })
+          .expect(200);
+      }
+      // Next saved receipt still gets the very next gapless number.
+      const prevLast = counters.reduce((max, c) => Math.max(max, c.lastNumber), 0);
+      const saved = await issue(simpleReceipt()).expect(201);
+      const seq = Number(saved.body.receiptNumber.split('/').at(-1));
+      expect(seq).toBe(prevLast + 1);
+    });
   });
 
   describe('numbering', () => {

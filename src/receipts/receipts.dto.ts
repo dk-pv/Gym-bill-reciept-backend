@@ -78,6 +78,25 @@ export class QuoteReceiptDto extends PickType(CreateReceiptDto, [
   'amountReceived',
 ] as const) {}
 
+/** Unsaved receipt payload for generating an 80 mm / A4 PDF without consuming a receipt number. */
+export class DraftReceiptPdfDto extends QuoteReceiptDto {
+  @IsOptional() @IsString() @MaxLength(120) @ReceiptText() memberName?: string;
+  @IsOptional() @IsString() @Length(1, 40) @ReceiptText() memberCode?: string;
+  @IsOptional()
+  @Matches(PHONE_PATTERN, {
+    message: 'memberPhone must be 10-13 digits, optionally starting with +',
+  })
+  memberPhone?: string;
+  @IsOptional() @IsString() @Length(1, 60) @ReceiptText() membershipType?: string;
+  @IsOptional()
+  @Matches(DATE_ONLY)
+  @IsISO8601({ strict: true })
+  membershipEnd?: string;
+  @IsEnum(PaymentMethod) paymentMethod: PaymentMethod;
+  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) notes?: string;
+  @IsOptional() @IsUUID() reissuedFromId?: string;
+}
+
 export class VoidReceiptDto {
   @IsString() @Length(3, 300) @ReceiptText() reason: string;
 }

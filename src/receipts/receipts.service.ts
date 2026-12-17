@@ -23,6 +23,7 @@ import {
 } from './numbering.js';
 import {
   CreateReceiptDto,
+  DraftReceiptPdfDto,
   ListReceiptsQuery,
   QuoteReceiptDto,
   ReceiptLineDto,
@@ -137,6 +138,72 @@ export class ReceiptsService {
       lines,
       calc,
     };
+  }
+
+  /**
+   * Builds a non-persisted receipt object from current form values so the client can download
+   * or share an 80 mm PDF before saving, without consuming an official receipt number.
+   */
+  async draftPdfData(
+    dto: DraftReceiptPdfDto,
+  ): Promise<{ receipt: ReceiptDetail; logo?: Buffer }> {
+    const { settings, lines, calc } = await this.buildQuote(this.prisma, dto);
+    const payment = this.payment(dto, calc.total);
+    const reissuedFrom = dto.reissuedFromId
+      ? await this.prisma.receipt.findUnique({
+          where: { id: dto.reissuedFromId },
+          select: { id: true, receiptNumber: true },
+        })
+      : null;
+    if (dto.reissuedFromId && !reissuedFrom) {
+      throw new NotFoundException('Original receipt not found');
+    }
+    const issuer = toIssuer(settings);
+    const issuedAt = new Date();
+    const receipt = {
+      id: 'draft',
+      receiptNumber: 'DRAFT',
+      financialYear: '',
+      status: 'ISSUED',
+      issuedAt,
+      memberName: dto.memberName?.trim() || '-',
+      memberCode: dto.memberCode?.trim() || null,
+      memberPhone: dto.memberPhone ?? null,
+      membershipType: dto.membershipType?.trim() || null,
+      membershipStart: null,
+      membershipEnd: dto.membershipEnd ? new Date(dto.membershipEnd) : null,
+      subtotal: calc.subtotal,
+      discount: calc.discount,
+      taxableAmount: calc.taxableAmount,
+      cgstAmount: calc.cgstAmount,
+      sgstAmount: calc.sgstAmount,
+      total: calc.total,
+      paymentMethod: dto.paymentMethod,
+      amountReceived: payment.amountReceived,
+      changeDue: payment.changeDue,
+      gstApplied: settings.gstEnabled,
+      pricesIncludeGst: settings.pricesIncludeGst,
+      issuer: issuer as unknown as Prisma.JsonValue,
+      notes: dto.notes?.trim() || null,
+      voidedAt: null,
+      voidReason: null,
+      reissuedFromId: reissuedFrom?.id ?? null,
+      reissuedFrom,
+      reissuedAs: null,
+      sheetSync: null,
+      items: lines.map(({ item, quantity }, i) => ({
+        id: `draft-${i}`,
+        receiptId: 'draft',
+        lineNo: i + 1,
+        catalogueItemId: item.id,
+        name: item.name,
+        sacCode: item.sacCode,
+        unitPrice: item.price,
+        quantity,
+        ...calc.lines[i],
+      })),
+    } satisfies ReceiptDetail;
+    return { receipt, logo: await this.logo(receipt) };
   }
 
   /**
@@ -443,7 +510,10 @@ export class ReceiptsService {
     }
   }
 
-  private payment(dto: CreateReceiptDto, total: Decimal) {
+  private payment(
+    dto: Pick<CreateReceiptDto, 'paymentMethod' | 'amountReceived'>,
+    total: Decimal,
+  ) {
     const amountReceived = dto.amountReceived
       ? new Decimal(dto.amountReceived)
       : total;

@@ -20,6 +20,7 @@ import { FontsController } from './receipt-fonts.js';
 import { SheetsModule } from '../sheets/sheets.js';
 import {
   CreateReceiptDto,
+  DraftReceiptPdfDto,
   ListReceiptsQuery,
   QuoteReceiptDto,
   ReissueReceiptDto,
@@ -54,6 +55,30 @@ export class ReceiptsController {
   @HttpCode(200)
   quote(@Body() dto: QuoteReceiptDto) {
     return this.receipts.quote(dto);
+  }
+
+  /** Renders an unsaved receipt PDF without saving or consuming an official receipt number. */
+  @Post('preview-pdf')
+  @HttpCode(200)
+  @ApiProduces('application/pdf')
+  @ApiQuery({ name: 'format', enum: ['a4', 'thermal'], required: false })
+  async draftPdf(
+    @Body() dto: DraftReceiptPdfDto,
+    @Query('format') format?: string,
+  ) {
+    if (format !== undefined && format !== 'a4' && format !== 'thermal') {
+      throw new BadRequestException('format must be a4 or thermal');
+    }
+    const { receipt, logo } = await this.receipts.draftPdfData(dto);
+    const pdf = await renderReceiptPdf(
+      receipt,
+      (format ?? 'thermal') as PdfFormat,
+      logo,
+    );
+    return new StreamableFile(pdf, {
+      type: 'application/pdf',
+      disposition: 'inline; filename="BAR-N-BOX-Draft-Receipt.pdf"',
+    });
   }
 
   /** Issues a receipt. Retrying with the same Idempotency-Key returns the same receipt. */

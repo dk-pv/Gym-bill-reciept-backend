@@ -444,7 +444,11 @@ export function renderReceiptPdf(
   logo?: Buffer,
 ): Promise<Buffer> {
   const issuer = r.issuer as unknown as Issuer;
-  const doc = newDocument(`${issuer.businessName} receipt ${r.receiptNumber}`);
+  const title =
+    r.id === 'draft'
+      ? `${issuer.businessName} draft receipt`
+      : `${issuer.businessName} receipt ${r.receiptNumber}`;
+  const doc = newDocument(title);
   const pages = layoutReceipt(r, format, logo, doc);
 
   return new Promise<Buffer>((resolve, reject) => {
