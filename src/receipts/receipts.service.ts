@@ -385,18 +385,21 @@ export class ReceiptsService {
     reason: string,
     client: string,
   ): Promise<ReceiptDetail> {
-    const count = await this.prisma.$transaction(async (tx) => {
-      const { count } = await tx.receipt.updateMany({
-        where: { id, status: 'ISSUED' },
-        data: {
-          status: 'VOID',
-          voidedAt: new Date(),
-          voidReason: reason,
-        },
-      });
-      if (count) await tx.sheetSync.upsert(requeueSheet(id));
-      return count;
-    });
+    const count = await this.prisma.$transaction(
+      async (tx) => {
+        const { count } = await tx.receipt.updateMany({
+          where: { id, status: 'ISSUED' },
+          data: {
+            status: 'VOID',
+            voidedAt: new Date(),
+            voidReason: reason,
+          },
+        });
+        if (count) await tx.sheetSync.upsert(requeueSheet(id));
+        return count;
+      },
+      { maxWait: 10_000, timeout: 20_000 },
+    );
     if (count === 0) {
       await this.get(id); // 404 if missing
       throw new ConflictException('Receipt is already void');
@@ -484,32 +487,39 @@ export class ReceiptsService {
         ],
       }),
     };
-    const [total, data] = await this.prisma.$transaction([
-      this.prisma.receipt.count({ where }),
-      this.prisma.receipt.findMany({
-        where,
-        orderBy: { issuedAt: 'desc' },
-        skip: (query.page - 1) * query.pageSize,
-        take: query.pageSize,
-        select: {
-          id: true,
-          receiptNumber: true,
-          status: true,
-          issuedAt: true,
-          memberName: true,
-          memberCode: true,
-          memberPhone: true,
-          membershipType: true,
-          subtotal: true,
-          discount: true,
-          total: true,
-          paymentMethod: true,
-          reissuedFrom: { select: { id: true, receiptNumber: true } },
-          reissuedAs: { select: { id: true, receiptNumber: true } },
-          sheetSync: { select: { status: true } },
-        },
-      }),
-    ]);
+    const skip = (query.page - 1) * query.pageSize;
+    // Run sequentially outside a transaction so read pagination never triggers
+    // Prisma's 2s $transaction start timeout (P2028) or pg concurrent-client warnings.
+    const { total, data } = await this.prisma.withRetry(async () => {
+      const total = await this.prisma.receipt.count({ where });
+      const data =
+        skip >= total
+          ? []
+          : await this.prisma.receipt.findMany({
+              where,
+              orderBy: { issuedAt: 'desc' },
+              skip,
+              take: query.pageSize,
+              select: {
+                id: true,
+                receiptNumber: true,
+                status: true,
+                issuedAt: true,
+                memberName: true,
+                memberCode: true,
+                memberPhone: true,
+                membershipType: true,
+                subtotal: true,
+                discount: true,
+                total: true,
+                paymentMethod: true,
+                reissuedFrom: { select: { id: true, receiptNumber: true } },
+                reissuedAs: { select: { id: true, receiptNumber: true } },
+                sheetSync: { select: { status: true } },
+              },
+            });
+      return { total, data };
+    });
     return {
       data: data.map(({ sheetSync, ...r }) => ({
         ...r,

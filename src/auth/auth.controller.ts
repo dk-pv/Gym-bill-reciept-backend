@@ -13,6 +13,7 @@ import { IsString, Length } from 'class-validator';
 import type { Response } from 'express';
 import {
   type AuthenticatedRequest,
+  OptionalAuth,
   REFRESH_COOKIE,
   Roles,
 } from './auth.guard.js';
@@ -46,6 +47,7 @@ export class AuthController {
   }
 
   @Post('logout')
+  @OptionalAuth()
   @HttpCode(200)
   logout(
     @Req() req: AuthenticatedRequest,

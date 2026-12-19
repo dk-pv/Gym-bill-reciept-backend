@@ -301,5 +301,78 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .expect(200);
     expect(filtered.body.total).toBe(1);
     expect(filtered.body.data[0].receiptNumber).toBe(r2.body.receiptNumber);
+
+    // Search with no matches returns clean empty state.
+    const empty = await admin
+      .get('/api/v1/admin/receipts')
+      .query({ q: 'NO_MATCH_99999', page: 1, pageSize: 20 })
+      .expect(200);
+    expect(empty.body).toEqual({
+      data: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+      totalPages: 1,
+    });
+
+    // Search by receipt number & memberCode works, and filters (date, status, sheetStatus) work.
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({ q: r2.body.receiptNumber })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.data.map((d: { id: string }) => d.id)).toContain(r2.body.id);
+      });
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({ q: 'H-02' })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.data.map((d: { id: string }) => d.id)).toContain(r2.body.id);
+      });
+
+    const todayIst = new Date().toLocaleDateString('en-CA', {
+      timeZone: 'Asia/Kolkata',
+    });
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({
+        from: todayIst,
+        to: todayIst,
+        status: 'ISSUED',
+        sheetStatus: 'PENDING',
+        page: 1,
+        pageSize: 1,
+      })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.data).toHaveLength(1);
+        expect(res.body.total).toBeGreaterThanOrEqual(2);
+        expect(res.body.totalPages).toBe(res.body.total);
+      });
+
+    // Void r1 and filter by VOID status.
+    await admin
+      .post(`/api/v1/receipts/${r1.body.id}/void`)
+      .set(CSRF)
+      .send({ reason: 'Filter regression check' })
+      .expect(200);
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({ q: r1.body.receiptNumber, status: 'VOID' })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.total).toBe(1);
+        expect(res.body.data[0].status).toBe('VOID');
+      });
+
+    // Out-of-range page returns empty data without erroring.
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({ page: 999, pageSize: 20 })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.data).toEqual([]);
+      });
   });
 });

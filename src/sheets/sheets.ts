@@ -362,19 +362,22 @@ export class SheetsSyncService
    * because the API started. When the database itself fails, the request answers 503 instead.
    */
   async status() {
-    const groups = await this.prisma.sheetSync.groupBy({
-      by: ['status'],
-      _count: { _all: true },
-      _max: { syncedAt: true },
+    const { groups, latest } = await this.prisma.withRetry(async () => {
+      const groups = await this.prisma.sheetSync.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+        _max: { syncedAt: true },
+      });
+      const latest = await this.prisma.sheetSync.findFirst({
+        where: { status: { not: 'SYNCED' }, lastError: { not: null } },
+        orderBy: { updatedAt: 'desc' },
+        select: { lastError: true },
+      });
+      return { groups, latest };
     });
     const count = (s: string) =>
       groups.find((g) => g.status === s)?._count._all ?? 0;
     const [pending, synced, failed] = [count('PENDING'), count('SYNCED'), count('FAILED')];
-    const latest = await this.prisma.sheetSync.findFirst({
-      where: { status: { not: 'SYNCED' }, lastError: { not: null } },
-      orderBy: { updatedAt: 'desc' },
-      select: { lastError: true },
-    });
     const state = !this.client
       ? 'not_configured'
       : failed

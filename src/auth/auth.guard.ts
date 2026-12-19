@@ -15,6 +15,8 @@ import type { AdminRole } from '../generated/prisma/enums.js';
 
 export const ROLES_KEY = 'roles';
 export const Roles = (...roles: AdminRole[]) => SetMetadata(ROLES_KEY, roles);
+export const OPTIONAL_AUTH_KEY = 'optionalAuth';
+export const OptionalAuth = () => SetMetadata(OPTIONAL_AUTH_KEY, true);
 
 export const ACCESS_COOKIE = 'bnb_access';
 export const REFRESH_COOKIE = 'bnb_refresh';
@@ -58,6 +60,13 @@ export class AdminAuthGuard implements CanActivate {
       ROLES_KEY,
       [ctx.getHandler(), ctx.getClass()],
     );
+    const optionalAuth = this.reflector.getAllAndOverride<boolean>(
+      OPTIONAL_AUTH_KEY,
+      [ctx.getHandler(), ctx.getClass()],
+    );
+    // Avoid checking admin_sessions in PostgreSQL on public routes unless required or opted in.
+    if (!requiredRoles?.length && !optionalAuth) return true;
+
     const req = ctx.switchToHttp().getRequest<AuthenticatedRequest>();
     const admin = await this.resolveAdmin(req);
     if (admin) req.admin = admin;
@@ -94,10 +103,12 @@ export class AdminAuthGuard implements CanActivate {
       return null;
     }
 
-    const session = await this.prisma.adminSession.findUnique({
-      where: { id: payload.sid },
-      include: { admin: true },
-    });
+    const session = await this.prisma.withRetry(() =>
+      this.prisma.adminSession.findUnique({
+        where: { id: payload.sid },
+        include: { admin: true },
+      }),
+    );
     if (
       !session ||
       session.revokedAt ||

@@ -117,25 +117,50 @@ export class SettingsController {
   ) {}
 
   private async getWithAssets() {
-    const settings = await this.prisma.gymSettings.findUnique({
-      where: { id: 1 },
-      include: {
-        logoAsset: { select: { id: true, publicUrl: true } },
-        headerImageAsset: { select: { id: true, publicUrl: true } },
-        receiptAsset: { select: { id: true, publicUrl: true } },
-      },
+    const { settings, assets } = await this.prisma.withRetry(async () => {
+      const settings = await this.prisma.gymSettings.findUnique({
+        where: { id: 1 },
+      });
+      if (!settings) {
+        return { settings: null, assets: [] as { id: string; publicUrl: string | null }[] };
+      }
+      const assetIds = [
+        ...new Set(
+          [
+            settings.logoAssetId,
+            settings.headerImageAssetId,
+            settings.receiptAssetId,
+          ].filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      // Fetch referenced media assets in one query only when configured, avoiding
+      // unnecessary parallel pool queries on Prisma's relation loader.
+      const assets = assetIds.length
+        ? await this.prisma.mediaAsset.findMany({
+            where: { id: { in: assetIds } },
+            select: { id: true, publicUrl: true },
+          })
+        : [];
+      return { settings, assets };
     });
     if (!settings) {
       throw new NotFoundException('Gym settings have not been configured yet');
     }
-    const { logoAsset, headerImageAsset, receiptAsset, ...base } = settings;
+    const byId = new Map(assets.map((a) => [a.id, a]));
     return {
-      ...base,
+      ...settings,
       logoUrl:
-        assetUrlFor(logoAsset) ??
-        (base.logoSha256 ? `/logos/${base.logoSha256}` : null),
-      headerImageUrl: assetUrlFor(headerImageAsset),
-      receiptAssetUrl: assetUrlFor(receiptAsset),
+        assetUrlFor(
+          settings.logoAssetId ? byId.get(settings.logoAssetId) : undefined,
+        ) ?? (settings.logoSha256 ? `/logos/${settings.logoSha256}` : null),
+      headerImageUrl: assetUrlFor(
+        settings.headerImageAssetId
+          ? byId.get(settings.headerImageAssetId)
+          : undefined,
+      ),
+      receiptAssetUrl: assetUrlFor(
+        settings.receiptAssetId ? byId.get(settings.receiptAssetId) : undefined,
+      ),
       storageMode: this.storage.usesObjectStorage ? 's3' : 'postgres',
     };
   }

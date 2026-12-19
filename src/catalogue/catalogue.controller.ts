@@ -23,7 +23,11 @@ import {
   Matches,
   MaxLength,
 } from 'class-validator';
-import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
+import {
+  AdminAuthGuard,
+  type AuthenticatedRequest,
+  Roles,
+} from '../auth/auth.guard.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
 import { MONEY_PATTERN, RATE_PATTERN } from '../common/money.js';
@@ -54,34 +58,42 @@ class UpdateCatalogueItemDto extends PartialType(CreateCatalogueItemDto) {}
 @ApiTags('catalogue')
 @Controller('catalogue')
 export class CatalogueController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly authGuard: AdminAuthGuard,
+  ) {}
 
   /** Active items for billing; pass includeInactive=true (admin only) for management. */
   @Get()
-  list(
+  async list(
     @Req() req: AuthenticatedRequest,
     @Query('includeInactive') includeInactive?: string,
     @Query('q') q?: string,
   ) {
     const wantInactive = includeInactive === 'true';
-    if (wantInactive && req.admin?.role !== 'ADMIN') {
-      throw new UnauthorizedException('Admin authentication required');
+    if (wantInactive) {
+      const admin = req.admin ?? (await this.authGuard.resolveAdmin(req));
+      if (admin?.role !== 'ADMIN') {
+        throw new UnauthorizedException('Admin authentication required');
+      }
     }
     const search = q?.trim();
-    return this.prisma.catalogueItem.findMany({
-      where: {
-        ...(wantInactive ? {} : { active: true }),
-        ...(search
-          ? {
-              OR: [
-                { name: { contains: search, mode: 'insensitive' } },
-                { description: { contains: search, mode: 'insensitive' } },
-              ],
-            }
-          : {}),
-      },
-      orderBy: { name: 'asc' },
-    });
+    return this.prisma.withRetry(() =>
+      this.prisma.catalogueItem.findMany({
+        where: {
+          ...(wantInactive ? {} : { active: true }),
+          ...(search
+            ? {
+                OR: [
+                  { name: { contains: search, mode: 'insensitive' } },
+                  { description: { contains: search, mode: 'insensitive' } },
+                ],
+              }
+            : {}),
+        },
+        orderBy: { name: 'asc' },
+      }),
+    );
   }
 
   @Post()
