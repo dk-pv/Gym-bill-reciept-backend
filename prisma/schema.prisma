@@ -22,6 +22,14 @@ enum PaymentMethod {
   BANK_TRANSFER
 }
 
+enum CardType {
+  VISA
+  MASTERCARD
+  RUPAY
+  AMEX
+  OTHER
+}
+
 enum ReceiptStatus {
   ISSUED
   VOID
@@ -33,21 +41,96 @@ enum SheetSyncStatus {
   FAILED
 }
 
+enum AdminRole {
+  ADMIN
+}
+
+enum AssetKind {
+  LOGO
+  HEADER_IMAGE
+  RECEIPT_ASSET
+}
+
+model AdminUser {
+  id           String         @id @default(uuid()) @db.Uuid
+  username     String         @unique @db.VarChar(80)
+  email        String?        @unique @db.VarChar(160)
+  passwordHash String         @map("password_hash") @db.VarChar(255)
+  role         AdminRole      @default(ADMIN)
+  active       Boolean        @default(true)
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  sessions     AdminSession[]
+
+  @@map("admins")
+}
+
+model AdminSession {
+  id               String    @id @default(uuid()) @db.Uuid
+  adminId          String    @map("admin_id") @db.Uuid
+  admin            AdminUser @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  refreshTokenHash String    @unique @map("refresh_token_hash") @db.Char(64)
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastUsedAt       DateTime? @map("last_used_at") @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([adminId])
+  @@index([expiresAt])
+  @@map("admin_sessions")
+}
+
+// Uploaded media assets (logos, header images, approved receipt assets).
+// Never stores base64; stores external S3/R2 object key + URL when configured, or raw binary BYTEA fallback.
+model MediaAsset {
+  id               String        @id @default(uuid()) @db.Uuid
+  sha256           String        @db.Char(64)
+  kind             AssetKind
+  contentType      String        @map("content_type") @db.VarChar(30)
+  sizeBytes        Int           @map("size_bytes")
+  storageProvider  String        @map("storage_provider") @db.VarChar(20)
+  storageKey       String        @unique @map("storage_key") @db.VarChar(255)
+  publicUrl        String?       @map("public_url") @db.VarChar(500)
+  data             Bytes?
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  logoFor          GymSettings[] @relation("LogoAsset")
+  headerImageFor   GymSettings[] @relation("HeaderImageAsset")
+  receiptAssetFor  GymSettings[] @relation("ReceiptAsset")
+
+  @@index([sha256, kind])
+  @@map("media_assets")
+}
+
 // Singleton row (id = 1, enforced by a CHECK constraint).
 model GymSettings {
-  id               Int      @id @default(1)
-  businessName     String   @map("business_name") @db.VarChar(120)
-  address          String   @db.VarChar(500)
-  phone            String?  @db.VarChar(20)
-  logoSha256       String?  @map("logo_sha256") @db.Char(64)
-  logo             Logo?    @relation(fields: [logoSha256], references: [sha256])
-  receiptPrefix    String   @map("receipt_prefix") @db.VarChar(4)
-  receiptFooter    String?  @map("receipt_footer") @db.VarChar(300)
-  gstEnabled       Boolean  @default(false) @map("gst_enabled")
-  gstin            String?  @db.Char(15)
-  gstLegalName     String?  @map("gst_legal_name") @db.VarChar(120)
-  pricesIncludeGst Boolean  @default(true) @map("prices_include_gst")
-  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id                 Int         @id @default(1)
+  businessName       String      @map("business_name") @db.VarChar(120)
+  address            String      @db.VarChar(500)
+  city               String?     @db.VarChar(80)
+  state              String?     @db.VarChar(80)
+  pinCode            String?     @map("pin_code") @db.VarChar(12)
+  phone              String?     @db.VarChar(20)
+  email              String?     @db.VarChar(160)
+  headerText         String?     @map("header_text") @db.VarChar(300)
+  logoSha256         String?     @map("logo_sha256") @db.Char(64)
+  logo               Logo?       @relation(fields: [logoSha256], references: [sha256])
+  logoAssetId        String?     @map("logo_asset_id") @db.Uuid
+  logoAsset          MediaAsset? @relation("LogoAsset", fields: [logoAssetId], references: [id])
+  headerImageAssetId String?     @map("header_image_asset_id") @db.Uuid
+  headerImageAsset   MediaAsset? @relation("HeaderImageAsset", fields: [headerImageAssetId], references: [id])
+  receiptAssetId     String?     @map("receipt_asset_id") @db.Uuid
+  receiptAsset       MediaAsset? @relation("ReceiptAsset", fields: [receiptAssetId], references: [id])
+  showLogo           Boolean     @default(true) @map("show_logo")
+  receiptHeading     String?     @map("receipt_heading") @db.VarChar(120)
+  receiptPrefix      String      @map("receipt_prefix") @db.VarChar(4)
+  receiptFooter      String?     @map("receipt_footer") @db.VarChar(300)
+  validityLabel      String      @default("MEMBERSHIP VALID THRU") @map("validity_label") @db.VarChar(60)
+  thankYouMessage    String?     @map("thank_you_message") @db.VarChar(300)
+  gstEnabled         Boolean     @default(false) @map("gst_enabled")
+  gstin              String?     @db.Char(15)
+  gstLegalName       String?     @map("gst_legal_name") @db.VarChar(120)
+  pricesIncludeGst   Boolean     @default(true) @map("prices_include_gst")
+  updatedAt          DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("gym_settings")
 }
@@ -110,10 +193,14 @@ model Receipt {
   cgstAmount       Decimal       @map("cgst_amount") @db.Decimal(12, 2)
   sgstAmount       Decimal       @map("sgst_amount") @db.Decimal(12, 2)
   total            Decimal       @db.Decimal(12, 2)
-  // Payment (single payment per receipt in Phase 1).
-  paymentMethod    PaymentMethod @map("payment_method")
-  amountReceived   Decimal       @map("amount_received") @db.Decimal(12, 2)
-  changeDue        Decimal       @map("change_due") @db.Decimal(12, 2)
+  // Payment (single payment per receipt).
+  paymentMethod      PaymentMethod @map("payment_method")
+  cardType           CardType?     @map("card_type")
+  cardLastFour       String?       @map("card_last_four") @db.Char(4)
+  upiId              String?       @map("upi_id") @db.VarChar(100)
+  showPaymentDetails Boolean       @default(true) @map("show_payment_details")
+  amountReceived     Decimal       @map("amount_received") @db.Decimal(12, 2)
+  changeDue          Decimal       @map("change_due") @db.Decimal(12, 2)
   // Tax mode and issuer details as they were when the receipt was issued.
   gstApplied       Boolean       @map("gst_applied")
   pricesIncludeGst Boolean       @map("prices_include_gst")

@@ -1,6 +1,7 @@
 import { ValidationPipe } from '@nestjs/common';
 import type { NestApplicationOptions } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppConfig } from './config.js';
 import { CSRF_HEADER, QuietErrorsFilter } from './common/http.js';
@@ -10,19 +11,26 @@ export const APP_OPTIONS: NestApplicationOptions = { bodyParser: false };
 
 /** Largest accepted JSON body; a 50-line receipt is about 5 KB. */
 export const JSON_LIMIT = '64kb';
-/** Largest accepted logo upload (also enforced by a CHECK constraint). */
-export const LOGO_LIMIT = '200kb';
-export const LOGO_TYPES = ['image/png', 'image/jpeg'];
+/** Largest accepted image upload (validated strictly by byte header + sharp). */
+export const LOGO_LIMIT = '512kb';
+export const LOGO_TYPES = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/octet-stream',
+];
 
 /** HTTP setup shared by main.ts and the e2e tests, so tests exercise the real stack. */
 export function configureApp(app: NestExpressApplication) {
   const config = app.get(AppConfig);
   app.setGlobalPrefix('api/v1');
   app.set('trust proxy', config.trustProxy);
+  app.use(cookieParser());
   // Apply CORS and security headers before host validation so browser responses (including
   // preflights and 421/4xx errors) still carry CORS headers for approved origins.
   app.enableCors({
     origin: config.corsOrigins,
+    credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     allowedHeaders: ['Content-Type', 'Idempotency-Key', CSRF_HEADER],
     exposedHeaders: ['Content-Disposition'],

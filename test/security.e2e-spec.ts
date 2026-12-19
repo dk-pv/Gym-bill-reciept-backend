@@ -3,7 +3,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppConfig } from '../src/config.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { RATE_LIMIT } from '../src/app.module.js';
-import { client, createApp, CSRF } from './helpers.js';
+import { adminClient, client, createApp, CSRF } from './helpers.js';
 
 const item = { name: 'Security test item', price: '10' };
 
@@ -13,14 +13,13 @@ describe('Security without login (e2e)', () => {
   beforeEach(async () => (app = await createApp()));
   afterEach(() => app.close());
 
-  it('serves the receipt workflow with no login, and has no auth routes', async () => {
+  it('serves the receipt workflow with no login, and protects admin auth endpoints', async () => {
     const api = client(app);
     await api.get('/api/v1/catalogue').expect(200);
     await api.get('/api/v1/receipts').expect(200);
-    for (const path of ['/api/v1/auth/login', '/api/v1/auth/refresh']) {
-      await api.post(path).set(CSRF).send({}).expect(404);
-    }
-    await api.get('/api/v1/auth/me').expect(404);
+    await api.post('/api/v1/auth/login').set(CSRF).send({}).expect(400);
+    await api.post('/api/v1/auth/refresh').set(CSRF).send({}).expect(401);
+    await api.get('/api/v1/auth/me').expect(401);
   });
 
   it('blocks state-changing requests without the CSRF header or from another origin', async () => {
@@ -42,8 +41,7 @@ describe('Security without login (e2e)', () => {
     expect(ok.headers['access-control-allow-origin']).toBe(
       'http://localhost:3000',
     );
-    // No cookies or credentials are used in Phase 1.
-    expect(ok.headers['access-control-allow-credentials']).toBeUndefined();
+    expect(ok.headers['access-control-allow-credentials']).toBe('true');
     const evil = await api
       .options('/api/v1/receipts')
       .set('Origin', 'https://evil.example')
@@ -52,7 +50,8 @@ describe('Security without login (e2e)', () => {
   });
 
   it('rejects unexpected body fields', async () => {
-    await client(app)
+    const admin = await adminClient(app);
+    await admin
       .post('/api/v1/catalogue')
       .set(CSRF)
       .send({ ...item, id: '00000000-0000-4000-8000-000000000000' })
@@ -60,7 +59,7 @@ describe('Security without login (e2e)', () => {
   });
 
   it('accepts only JSON bodies, up to 64 KB', async () => {
-    const api = client(app);
+    const api = await adminClient(app);
     const big = await api
       .post('/api/v1/catalogue')
       .set(CSRF)

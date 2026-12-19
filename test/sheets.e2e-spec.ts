@@ -7,7 +7,7 @@ import type TestAgent from 'supertest/lib/agent.js';
 import { AppConfig } from '../src/config.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { SHEET_COLUMNS, SheetsSyncService } from '../src/sheets/sheets.js';
-import { client, createApp, CSRF, key } from './helpers.js';
+import { adminClient, createApp, CSRF, key } from './helpers.js';
 
 // A service account key made for this test, and the environment that points the app at
 // the fake Google below. Real Google is never called.
@@ -165,7 +165,7 @@ describe('Google Sheets history (e2e, fake Google)', () => {
     app = await createApp();
     prisma = app.get(PrismaService);
     sheets = app.get(SheetsSyncService);
-    agent = client(app);
+    agent = await adminClient(app);
     plan = (
       await agent
         .post('/api/v1/catalogue')

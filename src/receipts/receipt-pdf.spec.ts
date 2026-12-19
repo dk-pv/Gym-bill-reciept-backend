@@ -270,6 +270,54 @@ describe('receipt PDF layout', () => {
     expect(text).toContain('/FontFile2'); // embedded TrueType, not a built-in font
     expect(text).not.toContain('/Helvetica');
   });
+
+  it('prints card and UPI payment details, and hides payment rows when showPaymentDetails is false', () => {
+    const cardLines = texts(
+      layoutReceipt(
+        receipt({
+          paymentMethod: 'CARD',
+          cardType: 'VISA',
+          cardLastFour: '4242',
+          showPaymentDetails: true,
+        }),
+        'thermal',
+      )[0],
+    ).map((t) => t.text);
+    expect(cardLines).toContain('PAYMENT');
+    expect(cardLines).toContain('CARD');
+    expect(cardLines).toContain('CARD TYPE');
+    expect(cardLines).toContain('VISA');
+    expect(cardLines).toContain('**** 4242');
+
+    const upiLines = texts(
+      layoutReceipt(
+        receipt({
+          paymentMethod: 'UPI',
+          upiId: 'name@okaxis',
+          showPaymentDetails: true,
+        }),
+        'thermal',
+      )[0],
+    ).map((t) => t.text);
+    expect(upiLines).toContain('UPI');
+    expect(upiLines).toContain('UPI ID');
+    expect(upiLines).toContain('name@okaxis');
+
+    const hiddenLines = texts(
+      layoutReceipt(
+        receipt({
+          paymentMethod: 'CARD',
+          cardType: 'AMEX',
+          cardLastFour: '1004',
+          showPaymentDetails: false,
+        }),
+        'thermal',
+      )[0],
+    ).map((t) => t.text);
+    expect(hiddenLines).not.toContain('PAYMENT');
+    expect(hiddenLines).not.toContain('**** 1004');
+    expect(hiddenLines).toContain('TOTAL');
+  });
 });
 
 describe('receipt fonts', () => {

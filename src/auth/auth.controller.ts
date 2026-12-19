@@ -1,0 +1,63 @@
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Post,
+  Req,
+  Res,
+} from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import { IsString, Length } from 'class-validator';
+import type { Response } from 'express';
+import {
+  type AuthenticatedRequest,
+  REFRESH_COOKIE,
+  Roles,
+} from './auth.guard.js';
+import { AuthService } from './auth.service.js';
+
+class LoginDto {
+  @IsString() @Length(1, 160) identifier: string;
+  @IsString() @Length(1, 200) password: string;
+}
+
+@ApiTags('auth')
+@Controller('auth')
+export class AuthController {
+  constructor(private readonly auth: AuthService) {}
+
+  @Post('login')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  login(@Body() dto: LoginDto, @Res({ passthrough: true }) res: Response) {
+    return this.auth.login(dto.identifier, dto.password, res);
+  }
+
+  @Post('refresh')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  refresh(
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.auth.refresh(req.cookies?.[REFRESH_COOKIE], res);
+  }
+
+  @Post('logout')
+  @HttpCode(200)
+  logout(
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    return this.auth.logout(req.admin, req.cookies?.[REFRESH_COOKIE], res);
+  }
+
+  @Get('me')
+  @Roles('ADMIN')
+  me(@Req() req: AuthenticatedRequest) {
+    const { id, username, email, role } = req.admin!;
+    return { id, username, email, role };
+  }
+}

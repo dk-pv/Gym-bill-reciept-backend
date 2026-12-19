@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 
 function required(name: string): string {
@@ -16,6 +17,7 @@ const list = (value: string) =>
 @Injectable()
 export class AppConfig {
   readonly isProduction = process.env.NODE_ENV === 'production';
+  readonly isTest = process.env.NODE_ENV === 'test';
   readonly port = Number(process.env.PORT ?? 4000);
   /**
    * Interface to listen on. Phase 1 has no login, so the default is this PC only;
@@ -49,6 +51,46 @@ export class AppConfig {
   /** Path to the service account's JSON key, kept outside the project folder. */
   readonly googleKeyFile =
     process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE?.trim() || undefined;
+
+  /** JWT signing secret for admin access tokens. Required outside test mode. */
+  readonly jwtAccessSecret =
+    process.env.JWT_ACCESS_SECRET?.trim() ||
+    (this.isTest
+      ? 'test-only-jwt-access-secret-not-for-production'
+      : required('JWT_ACCESS_SECRET'));
+  /** Separate refresh-token signing secret, or HMAC-derived from JWT_ACCESS_SECRET. */
+  readonly jwtRefreshSecret =
+    process.env.JWT_REFRESH_SECRET?.trim() ||
+    createHmac('sha256', this.jwtAccessSecret)
+      .update('bnb-admin-refresh-v1')
+      .digest('hex');
+  readonly accessTtlSeconds = Number(process.env.JWT_ACCESS_TTL_SECONDS) || 900;
+  readonly refreshTtlSeconds =
+    Number(process.env.JWT_REFRESH_TTL_SECONDS) || 60 * 60 * 24 * 7;
+
+  /** HttpOnly cookie flags: cross-site Vercel -> Render requires SameSite=None; Secure in production. */
+  readonly cookieSecure = process.env.COOKIE_SECURE
+    ? process.env.COOKIE_SECURE === 'true'
+    : this.isProduction;
+  readonly cookieSameSite = ((): 'lax' | 'strict' | 'none' => {
+    const raw = process.env.COOKIE_SAME_SITE?.trim().toLowerCase();
+    if (raw === 'lax' || raw === 'strict' || raw === 'none') return raw;
+    return this.isProduction ? 'none' : 'lax';
+  })();
+
+  /** Optional S3-compatible object storage (Cloudflare R2 / AWS S3). */
+  readonly objectStorageEndpoint =
+    process.env.OBJECT_STORAGE_ENDPOINT?.trim().replace(/\/$/, '') || undefined;
+  readonly objectStorageRegion =
+    process.env.OBJECT_STORAGE_REGION?.trim() || 'auto';
+  readonly objectStorageBucket =
+    process.env.OBJECT_STORAGE_BUCKET?.trim() || undefined;
+  readonly objectStorageAccessKeyId =
+    process.env.OBJECT_STORAGE_ACCESS_KEY_ID?.trim() || undefined;
+  readonly objectStorageSecretAccessKey =
+    process.env.OBJECT_STORAGE_SECRET_ACCESS_KEY?.trim() || undefined;
+  readonly objectStoragePublicUrl =
+    process.env.OBJECT_STORAGE_PUBLIC_URL?.trim().replace(/\/$/, '') || undefined;
 
   constructor() {
     if (this.corsOrigins.includes('*')) {

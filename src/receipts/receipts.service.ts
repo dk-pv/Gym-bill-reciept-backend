@@ -16,17 +16,20 @@ import {
 import { Decimal, stableHash } from '../common/money.js';
 import { calculateReceipt } from './calculator.js';
 import { SheetsSyncService } from '../sheets/sheets.js';
+import { StorageService } from '../storage/storage.service.js';
 import {
   financialYear,
   formatReceiptNumber,
   istDayStart,
 } from './numbering.js';
 import {
+  CARD_LAST_FOUR_PATTERN,
   CreateReceiptDto,
   DraftReceiptPdfDto,
   ListReceiptsQuery,
   QuoteReceiptDto,
   ReceiptLineDto,
+  UPI_ID_PATTERN,
 } from './receipts.dto.js';
 
 type Db = PrismaService | Prisma.TransactionClient;
@@ -47,20 +50,62 @@ export type ReceiptDetail = Prisma.ReceiptGetPayload<typeof DETAIL>;
 export interface Issuer {
   businessName: string;
   address: string;
+  city?: string | null;
+  state?: string | null;
+  pinCode?: string | null;
   phone: string | null;
+  email?: string | null;
+  headerText?: string | null;
+  receiptHeading?: string | null;
+  validityLabel?: string | null;
+  thankYouMessage?: string | null;
+  showLogo?: boolean;
   /** Key of the logo in the logos table (rows there never change). */
   logoSha256: string | null;
+  logoAssetId?: string | null;
+  logoUrl?: string | null;
+  headerImageAssetId?: string | null;
+  headerImageUrl?: string | null;
+  receiptAssetId?: string | null;
+  receiptAssetUrl?: string | null;
   gstin: string | null;
   gstLegalName: string | null;
   receiptFooter: string | null;
 }
 
+type SettingsWithAssets = GymSettings & {
+  logoAsset?: { id: string; publicUrl: string | null } | null;
+  headerImageAsset?: { id: string; publicUrl: string | null } | null;
+  receiptAsset?: { id: string; publicUrl: string | null } | null;
+};
+
+const assetRef = (
+  asset: { id: string; publicUrl: string | null } | null | undefined,
+) => (asset ? asset.publicUrl || `/assets/${asset.id}` : null);
+
 /** The issuer block a receipt issued now would carry. GST identity only in GST mode. */
-const toIssuer = (settings: GymSettings): Issuer => ({
+const toIssuer = (settings: SettingsWithAssets): Issuer => ({
   businessName: settings.businessName,
   address: settings.address,
+  city: settings.city,
+  state: settings.state,
+  pinCode: settings.pinCode,
   phone: settings.phone,
+  email: settings.email,
+  headerText: settings.headerText,
+  receiptHeading: settings.receiptHeading,
+  validityLabel: settings.validityLabel,
+  thankYouMessage: settings.thankYouMessage,
+  showLogo: settings.showLogo,
   logoSha256: settings.logoSha256,
+  logoAssetId: settings.logoAssetId,
+  logoUrl:
+    assetRef(settings.logoAsset) ??
+    (settings.logoSha256 ? `/logos/${settings.logoSha256}` : null),
+  headerImageAssetId: settings.headerImageAssetId,
+  headerImageUrl: assetRef(settings.headerImageAsset),
+  receiptAssetId: settings.receiptAssetId,
+  receiptAssetUrl: assetRef(settings.receiptAsset),
   gstin: settings.gstEnabled ? settings.gstin : null,
   gstLegalName: settings.gstEnabled ? settings.gstLegalName : null,
   receiptFooter: settings.receiptFooter,
@@ -95,6 +140,7 @@ export class ReceiptsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly sheets: SheetsSyncService,
+    private readonly storage: StorageService,
   ) {}
 
   /**
@@ -144,9 +190,10 @@ export class ReceiptsService {
    * Builds a non-persisted receipt object from current form values so the client can download
    * or share an 80 mm PDF before saving, without consuming an official receipt number.
    */
-  async draftPdfData(
-    dto: DraftReceiptPdfDto,
-  ): Promise<{ receipt: ReceiptDetail; logo?: Buffer }> {
+  async draftPdfData(dto: DraftReceiptPdfDto): Promise<{
+    receipt: ReceiptDetail;
+    images: { logo?: Buffer; headerImage?: Buffer; receiptAsset?: Buffer };
+  }> {
     const { settings, lines, calc } = await this.buildQuote(this.prisma, dto);
     const payment = this.payment(dto, calc.total);
     const reissuedFrom = dto.reissuedFromId
@@ -179,8 +226,7 @@ export class ReceiptsService {
       sgstAmount: calc.sgstAmount,
       total: calc.total,
       paymentMethod: dto.paymentMethod,
-      amountReceived: payment.amountReceived,
-      changeDue: payment.changeDue,
+      ...payment,
       gstApplied: settings.gstEnabled,
       pricesIncludeGst: settings.pricesIncludeGst,
       issuer: issuer as unknown as Prisma.JsonValue,
@@ -203,7 +249,10 @@ export class ReceiptsService {
         ...calc.lines[i],
       })),
     } satisfies ReceiptDetail;
-    return { receipt, logo: await this.logo(receipt) };
+    return {
+      receipt,
+      images: await this.receiptImages(receipt),
+    };
   }
 
   /**
@@ -371,16 +420,55 @@ export class ReceiptsService {
 
   /** The logo the receipt was issued with, for its PDF. */
   async logo(receipt: ReceiptDetail): Promise<Buffer | undefined> {
-    const sha256 = (receipt.issuer as unknown as Issuer).logoSha256;
+    const issuer = receipt.issuer as unknown as Issuer;
+    if (issuer.showLogo === false) return undefined;
+    if (issuer.logoAssetId) {
+      return this.loadAssetPdfBuffer(issuer.logoAssetId);
+    }
+    const sha256 = issuer.logoSha256;
     if (!sha256) return undefined;
     const logo = await this.prisma.logo.findUnique({ where: { sha256 } });
     return logo ? Buffer.from(logo.data) : undefined;
+  }
+
+  async receiptImages(receipt: ReceiptDetail): Promise<{
+    logo?: Buffer;
+    headerImage?: Buffer;
+    receiptAsset?: Buffer;
+  }> {
+    const issuer = receipt.issuer as unknown as Issuer;
+    const [logo, headerImage, receiptAsset] = await Promise.all([
+      this.logo(receipt),
+      issuer.headerImageAssetId
+        ? this.loadAssetPdfBuffer(issuer.headerImageAssetId)
+        : Promise.resolve(undefined),
+      issuer.receiptAssetId
+        ? this.loadAssetPdfBuffer(issuer.receiptAssetId)
+        : Promise.resolve(undefined),
+    ]);
+    return { logo, headerImage, receiptAsset };
+  }
+
+  private async loadAssetPdfBuffer(id: string): Promise<Buffer | undefined> {
+    const asset = await this.prisma.mediaAsset.findUnique({ where: { id } });
+    if (!asset) return undefined;
+    const raw =
+      asset.storageProvider === 's3'
+        ? await this.storage.getObject(asset.storageKey)
+        : asset.data
+          ? Buffer.from(asset.data)
+          : undefined;
+    if (!raw) return undefined;
+    return this.storage.toPdfDrawable(raw, asset.contentType);
   }
 
   async list(query: ListReceiptsQuery) {
     const q = query.q?.trim();
     const where: Prisma.ReceiptWhereInput = {
       status: query.status,
+      ...(query.sheetStatus
+        ? { sheetSync: { is: { status: query.sheetStatus } } }
+        : {}),
       issuedAt: {
         gte: query.from ? istDayStart(query.from) : undefined,
         lt: query.to
@@ -411,8 +499,13 @@ export class ReceiptsService {
           memberName: true,
           memberCode: true,
           memberPhone: true,
+          membershipType: true,
+          subtotal: true,
+          discount: true,
           total: true,
           paymentMethod: true,
+          reissuedFrom: { select: { id: true, receiptNumber: true } },
+          reissuedAs: { select: { id: true, receiptNumber: true } },
           sheetSync: { select: { status: true } },
         },
       }),
@@ -425,6 +518,7 @@ export class ReceiptsService {
       total,
       page: query.page,
       pageSize: query.pageSize,
+      totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
     };
   }
 
@@ -457,8 +551,15 @@ export class ReceiptsService {
     }
   }
 
-  private async requireSettings(db: Db) {
-    const settings = await db.gymSettings.findUnique({ where: { id: 1 } });
+  private async requireSettings(db: Db): Promise<SettingsWithAssets> {
+    const settings = await db.gymSettings.findUnique({
+      where: { id: 1 },
+      include: {
+        logoAsset: { select: { id: true, publicUrl: true } },
+        headerImageAsset: { select: { id: true, publicUrl: true } },
+        receiptAsset: { select: { id: true, publicUrl: true } },
+      },
+    });
     if (!settings) {
       throw new ConflictException(
         'Configure the gym settings before issuing receipts',
@@ -511,7 +612,15 @@ export class ReceiptsService {
   }
 
   private payment(
-    dto: Pick<CreateReceiptDto, 'paymentMethod' | 'amountReceived'>,
+    dto: Pick<
+      CreateReceiptDto,
+      | 'paymentMethod'
+      | 'amountReceived'
+      | 'cardType'
+      | 'cardLastFour'
+      | 'upiId'
+      | 'showPaymentDetails'
+    >,
     total: Decimal,
   ) {
     const amountReceived = dto.amountReceived
@@ -523,7 +632,73 @@ export class ReceiptsService {
     if (dto.paymentMethod !== 'CASH' && !amountReceived.eq(total)) {
       throw new BadRequestException('Only cash payments can include change');
     }
-    return { amountReceived, changeDue: amountReceived.sub(total) };
+
+    const showPaymentDetails = dto.showPaymentDetails ?? true;
+    const upiId = dto.upiId?.trim() || undefined;
+
+    if (dto.paymentMethod === 'CASH') {
+      if (dto.cardType || dto.cardLastFour || upiId) {
+        throw new BadRequestException(
+          'Card or UPI details are not allowed for cash payments',
+        );
+      }
+      return {
+        amountReceived,
+        changeDue: amountReceived.sub(total),
+        cardType: null,
+        cardLastFour: null,
+        upiId: null,
+        showPaymentDetails,
+      };
+    }
+
+    if (dto.paymentMethod === 'CARD') {
+      if (upiId) {
+        throw new BadRequestException(
+          'UPI ID is not allowed for card payments',
+        );
+      }
+      if (
+        !dto.cardType ||
+        !dto.cardLastFour ||
+        !CARD_LAST_FOUR_PATTERN.test(dto.cardLastFour)
+      ) {
+        throw new BadRequestException(
+          'Card type and last 4 digits are required for card payments',
+        );
+      }
+      return {
+        amountReceived,
+        changeDue: new Decimal(0),
+        cardType: dto.cardType,
+        cardLastFour: dto.cardLastFour,
+        upiId: null,
+        showPaymentDetails,
+      };
+    }
+
+    if (dto.paymentMethod === 'UPI') {
+      if (dto.cardType || dto.cardLastFour) {
+        throw new BadRequestException(
+          'Card details are not allowed for UPI payments',
+        );
+      }
+      if (!upiId || !UPI_ID_PATTERN.test(upiId)) {
+        throw new BadRequestException(
+          'Valid UPI ID is required for UPI payments',
+        );
+      }
+      return {
+        amountReceived,
+        changeDue: new Decimal(0),
+        cardType: null,
+        cardLastFour: null,
+        upiId,
+        showPaymentDetails,
+      };
+    }
+
+    throw new BadRequestException('Payment method must be Cash, Card, or UPI');
   }
 
   private async voidForReissue(

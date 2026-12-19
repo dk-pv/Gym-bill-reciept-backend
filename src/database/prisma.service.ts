@@ -10,6 +10,7 @@ import {
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import { AppConfig } from '../config.js';
+import { StorageService } from '../storage/storage.service.js';
 
 /** P2002 = unique constraint violated, P2025 = record to update not found. */
 export const isPrismaError = (e: unknown, code: 'P2002' | 'P2025') =>
@@ -138,10 +139,10 @@ export class PrismaService
   }
 }
 
-/** Config and database access, available to every module. */
+/** Config, storage, and database access, available to every module. */
 @Global()
 @Module({
-  providers: [AppConfig, PrismaService],
-  exports: [AppConfig, PrismaService],
+  providers: [AppConfig, PrismaService, StorageService],
+  exports: [AppConfig, PrismaService, StorageService],
 })
 export class CoreModule {}

@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import { AppModule } from '../src/app.module.js';
 import { APP_OPTIONS, configureApp } from '../src/app.setup.js';
+import { AuthService } from '../src/auth/auth.service.js';
+import { PrismaService } from '../src/database/prisma.service.js';
 
 export const ORIGIN = 'http://localhost:3000';
 /** Headers a browser on the allowed origin sends with state-changing requests. */
@@ -23,9 +25,42 @@ export async function createApp() {
   return app;
 }
 
-/** An HTTP client for the app. Phase 1 has no login, so no session is needed. */
+/** An HTTP client for the app. */
 export const client = (app: NestExpressApplication) =>
   request.agent(app.getHttpServer());
+
+export const TEST_ADMIN = {
+  username: 'testadmin',
+  email: 'admin@test.local',
+  password: 'TestAdminPassword123!',
+};
+
+/** Ensures the test admin exists and returns an authenticated supertest agent. */
+export async function adminClient(app: NestExpressApplication) {
+  const prisma = app.get(PrismaService);
+  const auth = app.get(AuthService);
+  const passwordHash = await auth.hashPassword(TEST_ADMIN.password);
+  await prisma.adminUser.upsert({
+    where: { username: TEST_ADMIN.username },
+    create: {
+      username: TEST_ADMIN.username,
+      email: TEST_ADMIN.email,
+      passwordHash,
+      role: 'ADMIN',
+      active: true,
+    },
+    update: { passwordHash, role: 'ADMIN', active: true },
+  });
+  const agent = request.agent(app.getHttpServer());
+  const res = await agent
+    .post('/api/v1/auth/login')
+    .set(CSRF)
+    .send({ identifier: TEST_ADMIN.username, password: TEST_ADMIN.password });
+  if (res.status !== 200) {
+    throw new Error(`Test admin login failed (${res.status}): ${JSON.stringify(res.body)}`);
+  }
+  return agent;
+}
 
 /** Supertest parser that collects a binary body (PDFs, images) as a Buffer. */
 export const binary = (

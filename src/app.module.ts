@@ -20,6 +20,8 @@ import {
   PrismaService,
 } from './database/prisma.service.js';
 import { CsrfGuard } from './common/http.js';
+import { AuthModule } from './auth/auth.module.js';
+import { AdminAuthGuard } from './auth/auth.guard.js';
 import { SettingsModule } from './settings/settings.controller.js';
 import { CatalogueModule } from './catalogue/catalogue.controller.js';
 import { ReceiptsModule } from './receipts/receipts.controller.js';
@@ -70,6 +72,7 @@ export class HealthController {
 @Module({
   imports: [
     CoreModule,
+    AuthModule,
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: RATE_LIMIT }]),
     SettingsModule,
     CatalogueModule,
@@ -79,6 +82,7 @@ export class HealthController {
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     { provide: APP_GUARD, useClass: CsrfGuard },
+    { provide: APP_GUARD, useClass: AdminAuthGuard },
   ],
 })
 export class AppModule {}

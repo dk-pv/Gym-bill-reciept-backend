@@ -11,6 +11,8 @@ import {
   Patch,
   Post,
   Query,
+  Req,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiTags, PartialType } from '@nestjs/swagger';
 import {
@@ -21,6 +23,7 @@ import {
   Matches,
   MaxLength,
 } from 'class-validator';
+import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
 import { MONEY_PATTERN, RATE_PATTERN } from '../common/money.js';
@@ -53,16 +56,36 @@ class UpdateCatalogueItemDto extends PartialType(CreateCatalogueItemDto) {}
 export class CatalogueController {
   constructor(private readonly prisma: PrismaService) {}
 
-  /** Active items for billing; pass includeInactive=true to manage the full list. */
+  /** Active items for billing; pass includeInactive=true (admin only) for management. */
   @Get()
-  list(@Query('includeInactive') includeInactive?: string) {
+  list(
+    @Req() req: AuthenticatedRequest,
+    @Query('includeInactive') includeInactive?: string,
+    @Query('q') q?: string,
+  ) {
+    const wantInactive = includeInactive === 'true';
+    if (wantInactive && req.admin?.role !== 'ADMIN') {
+      throw new UnauthorizedException('Admin authentication required');
+    }
+    const search = q?.trim();
     return this.prisma.catalogueItem.findMany({
-      where: includeInactive === 'true' ? {} : { active: true },
+      where: {
+        ...(wantInactive ? {} : { active: true }),
+        ...(search
+          ? {
+              OR: [
+                { name: { contains: search, mode: 'insensitive' } },
+                { description: { contains: search, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
+      },
       orderBy: { name: 'asc' },
     });
   }
 
   @Post()
+  @Roles('ADMIN')
   async create(@Body() dto: CreateCatalogueItemDto) {
     try {
       return await this.prisma.catalogueItem.create({ data: dto });
@@ -76,6 +99,7 @@ export class CatalogueController {
   /** Items are never deleted (receipts reference them); set active=false to retire one.
    *  Price changes apply to future receipts only — issued receipts keep their snapshot. */
   @Patch(':id')
+  @Roles('ADMIN')
   async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCatalogueItemDto,

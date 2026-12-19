@@ -14,6 +14,7 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { ApiHeader, ApiProduces, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { Roles } from '../auth/auth.guard.js';
 import { ReceiptsService } from './receipts.service.js';
 import { PdfFormat, renderReceiptPdf } from './receipt-pdf.js';
 import { FontsController } from './receipt-fonts.js';
@@ -69,11 +70,11 @@ export class ReceiptsController {
     if (format !== undefined && format !== 'a4' && format !== 'thermal') {
       throw new BadRequestException('format must be a4 or thermal');
     }
-    const { receipt, logo } = await this.receipts.draftPdfData(dto);
+    const { receipt, images } = await this.receipts.draftPdfData(dto);
     const pdf = await renderReceiptPdf(
       receipt,
       (format ?? 'thermal') as PdfFormat,
-      logo,
+      images,
     );
     return new StreamableFile(pdf, {
       type: 'application/pdf',
@@ -118,7 +119,7 @@ export class ReceiptsController {
     const pdf = await renderReceiptPdf(
       receipt,
       (format ?? 'thermal') as PdfFormat,
-      await this.receipts.logo(receipt),
+      await this.receipts.receiptImages(receipt),
     );
     return new StreamableFile(pdf, {
       type: 'application/pdf',
@@ -128,6 +129,7 @@ export class ReceiptsController {
 
   /** Voids an issued receipt. Receipts are never deleted or edited. */
   @Post(':id/void')
+  @Roles('ADMIN')
   @HttpCode(200)
   void(
     @Param('id', ParseUUIDPipe) id: string,
@@ -153,9 +155,22 @@ export class ReceiptsController {
   }
 }
 
+@ApiTags('receipts')
+@Controller('admin/receipts')
+@Roles('ADMIN')
+export class AdminReceiptsController {
+  constructor(private readonly receipts: ReceiptsService) {}
+
+  /** Full saved receipt history with search, date filters, status, and Sheet sync status. */
+  @Get()
+  list(@Query() query: ListReceiptsQuery) {
+    return this.receipts.list(query);
+  }
+}
+
 @Module({
   imports: [SheetsModule],
-  controllers: [ReceiptsController, FontsController],
+  controllers: [ReceiptsController, AdminReceiptsController, FontsController],
   providers: [ReceiptsService],
 })
 export class ReceiptsModule {}

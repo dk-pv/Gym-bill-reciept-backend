@@ -5,6 +5,17 @@ import { fontRuns, RECEIPT_FONTS } from './receipt-fonts.js';
 
 export type PdfFormat = 'a4' | 'thermal';
 
+export interface ReceiptPdfImages {
+  logo?: Buffer;
+  headerImage?: Buffer;
+  receiptAsset?: Buffer;
+}
+
+const normalizeImages = (
+  input?: Buffer | ReceiptPdfImages,
+): ReceiptPdfImages =>
+  Buffer.isBuffer(input) ? { logo: input } : (input ?? {});
+
 /**
  * The one BAR N BOX receipt design, as a PDF. The browser preview draws the same lines in
  * the same order (gym-billing-system/components/bnb-receipt.tsx): change both together.
@@ -66,6 +77,13 @@ const PAYMENT_LABEL = {
   UPI: 'UPI',
   CARD: 'CARD',
   BANK_TRANSFER: 'BANK TRANSFER',
+};
+const CARD_LABEL = {
+  VISA: 'VISA',
+  MASTERCARD: 'MASTERCARD',
+  RUPAY: 'RUPAY',
+  AMEX: 'AMERICAN EXPRESS',
+  OTHER: 'OTHER',
 };
 
 /** Throws if pdfkit cannot draw the image, so a bad logo upload never breaks a receipt. */
@@ -264,19 +282,34 @@ const itemLabel = (name: string, quantity: number, unitPrice: string) =>
 function receiptBlocks(
   r: ReceiptDetail,
   k: ReturnType<typeof layoutKit>,
-  logo?: Buffer,
+  images: ReceiptPdfImages,
 ): Block[] {
   const issuer = r.issuer as unknown as Issuer;
-  const lines = (text: string | null, rel = 1) =>
+  const lines = (text: string | null | undefined, rel = 1) =>
     (text ?? '')
       .split('\n')
       .filter((l) => l.trim())
       .map((l) => k.text(l, 'center', rel));
   const b: Block[] = [];
 
-  if (logo) b.push(k.image(logo));
-  b.push(k.text(`— ${issuer.businessName} —`, 'center', TITLE, true));
-  b.push(...lines(issuer.address), ...lines(issuer.phone));
+  if (images.logo && issuer.showLogo !== false) b.push(k.image(images.logo));
+  if (images.headerImage) b.push(k.image(images.headerImage));
+  const heading = issuer.receiptHeading?.trim() || issuer.businessName;
+  b.push(k.text(`— ${heading} —`, 'center', TITLE, true));
+  if (issuer.receiptHeading?.trim() && issuer.receiptHeading.trim() !== issuer.businessName) {
+    b.push(k.text(issuer.businessName, 'center', 1));
+  }
+  b.push(...lines(issuer.address));
+  const locationLine = [
+    [issuer.city, issuer.state].filter(Boolean).join(', '),
+    issuer.pinCode,
+  ]
+    .filter(Boolean)
+    .join(' - ');
+  if (locationLine) b.push(k.text(locationLine, 'center', 1));
+  b.push(...lines(issuer.phone));
+  if (issuer.email) b.push(k.text(issuer.email, 'center', 1));
+  if (issuer.headerText) b.push(...lines(issuer.headerText, 0.95));
   if (r.gstApplied) {
     b.push(k.text(`${issuer.gstLegalName} | GSTIN ${issuer.gstin}`));
     b.push(k.text('TAX INVOICE', 'center', 1.2));
@@ -327,19 +360,38 @@ function receiptBlocks(
       k.row('TOTAL', money(r.total), true),
     ]),
   );
-  b.push(k.gap());
-  b.push(
-    k.stack([
+  if (r.showPaymentDetails !== false) {
+    b.push(k.gap());
+    const paymentRows: Block[] = [
       k.row('PAYMENT', PAYMENT_LABEL[r.paymentMethod]),
-      ...(r.paymentMethod === 'CASH'
-        ? [k.row('CASH', money(r.amountReceived)), k.row('CHANGE', money(r.changeDue))]
-        : [k.row('AMOUNT PAID', money(r.amountReceived))]),
-    ]),
-  );
+    ];
+    if (r.paymentMethod === 'CASH') {
+      paymentRows.push(
+        k.row('CASH', money(r.amountReceived)),
+        k.row('CHANGE', money(r.changeDue)),
+      );
+    } else if (r.paymentMethod === 'CARD') {
+      if (r.cardType) paymentRows.push(k.row('CARD TYPE', CARD_LABEL[r.cardType]));
+      if (r.cardLastFour) paymentRows.push(k.row('CARD', `**** ${r.cardLastFour}`));
+      if (!r.cardType && !r.cardLastFour) {
+        paymentRows.push(k.row('AMOUNT PAID', money(r.amountReceived)));
+      }
+    } else if (r.paymentMethod === 'UPI') {
+      paymentRows.push(
+        r.upiId
+          ? k.row('UPI ID', r.upiId)
+          : k.row('AMOUNT PAID', money(r.amountReceived)),
+      );
+    } else {
+      paymentRows.push(k.row('AMOUNT PAID', money(r.amountReceived)));
+    }
+    b.push(k.stack(paymentRows));
+  }
   b.push(k.gap());
+  const validityLabel = issuer.validityLabel?.trim() || 'MEMBERSHIP VALID THRU';
   b.push(
     k.text(
-      `MEMBERSHIP VALID THRU: ${r.membershipEnd ? day(r.membershipEnd) : '-'}`,
+      `${validityLabel}: ${r.membershipEnd ? day(r.membershipEnd) : '-'}`,
     ),
   );
   b.push(k.gap());
@@ -347,7 +399,14 @@ function receiptBlocks(
     b.push(k.text(`Replaces ${r.reissuedFrom.receiptNumber}`, 'center', 0.9));
   }
   if (r.notes) b.push(k.text(`Note: ${r.notes}`, 'left', 0.9));
+  if (issuer.thankYouMessage) {
+    b.push(...lines(issuer.thankYouMessage, 0.95));
+  }
   b.push(k.stack(lines(issuer.receiptFooter)));
+  if (images.receiptAsset) {
+    b.push(k.gap(ITEM_GAP));
+    b.push(k.image(images.receiptAsset));
+  }
   return b;
 }
 
@@ -361,12 +420,12 @@ function newDocument(title: string) {
 export function layoutReceipt(
   r: ReceiptDetail,
   format: PdfFormat,
-  logo?: Buffer,
+  logoOrImages?: Buffer | ReceiptPdfImages,
   doc = newDocument(''),
 ): Page[] {
   const scale = format === 'a4' ? 1.5 : 1;
   const k = layoutKit(doc, scale);
-  const blocks = receiptBlocks(r, k, logo);
+  const blocks = receiptBlocks(r, k, normalizeImages(logoOrImages));
   const pad = PADDING * scale;
 
   if (format === 'thermal') {
@@ -441,7 +500,7 @@ export function layoutReceipt(
 export function renderReceiptPdf(
   r: ReceiptDetail,
   format: PdfFormat,
-  logo?: Buffer,
+  logoOrImages?: Buffer | ReceiptPdfImages,
 ): Promise<Buffer> {
   const issuer = r.issuer as unknown as Issuer;
   const title =
@@ -449,7 +508,7 @@ export function renderReceiptPdf(
       ? `${issuer.businessName} draft receipt`
       : `${issuer.businessName} receipt ${r.receiptNumber}`;
   const doc = newDocument(title);
-  const pages = layoutReceipt(r, format, logo, doc);
+  const pages = layoutReceipt(r, format, logoOrImages, doc);
 
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];

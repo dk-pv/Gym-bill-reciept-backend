@@ -1,0 +1,305 @@
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import jwt from 'jsonwebtoken';
+import sharp from 'sharp';
+import { AppConfig } from '../src/config.js';
+import { PrismaService } from '../src/database/prisma.service.js';
+import {
+  adminClient,
+  binary,
+  client,
+  createApp,
+  CSRF,
+  key,
+  png,
+  TEST_ADMIN,
+} from './helpers.js';
+
+describe('Admin auth, authorization, uploads, and management (e2e)', () => {
+  let app: NestExpressApplication;
+  let prisma: PrismaService;
+  let config: AppConfig;
+  let admin: Awaited<ReturnType<typeof adminClient>>;
+  let itemId: string;
+
+  beforeAll(async () => {
+    app = await createApp();
+    prisma = app.get(PrismaService);
+    config = app.get(AppConfig);
+    admin = await adminClient(app);
+    await admin
+      .put('/api/v1/settings')
+      .set(CSRF)
+      .send({
+        businessName: 'BAR N BOX',
+        address: '506, Meyyanur',
+        phone: '(+91) 96457 84580',
+        receiptPrefix: 'ADM',
+        receiptFooter: 'Keep pushing!',
+        gstEnabled: false,
+        pricesIncludeGst: true,
+      })
+      .expect(200);
+    const item = await admin
+      .post('/api/v1/catalogue')
+      .set(CSRF)
+      .send({ name: 'Admin Test Plan', price: '1500' })
+      .expect(201);
+    itemId = item.body.id;
+  });
+
+  afterAll(() => app.close());
+
+  it('blocks unauthenticated access to every admin endpoint while keeping receipt creation open', async () => {
+    const anon = client(app);
+    await anon.get('/api/v1/auth/me').expect(401);
+    await anon
+      .put('/api/v1/settings')
+      .set(CSRF)
+      .send({
+        businessName: 'Hacked',
+        address: 'Nowhere',
+        receiptPrefix: 'HCK',
+        gstEnabled: false,
+        pricesIncludeGst: true,
+      })
+      .expect(401);
+    await anon
+      .put('/api/v1/settings/logo')
+      .set(CSRF)
+      .set('Content-Type', 'image/png')
+      .send(png())
+      .expect(401);
+    await anon.delete('/api/v1/settings/logo').set(CSRF).expect(401);
+    await anon
+      .post('/api/v1/admin/assets?kind=LOGO')
+      .set(CSRF)
+      .set('Content-Type', 'image/png')
+      .send(png())
+      .expect(401);
+    await anon.delete('/api/v1/admin/assets/LOGO').set(CSRF).expect(401);
+    await anon
+      .post('/api/v1/catalogue')
+      .set(CSRF)
+      .send({ name: 'Unauthorized Item', price: '10' })
+      .expect(401);
+    await anon
+      .patch(`/api/v1/catalogue/${itemId}`)
+      .set(CSRF)
+      .send({ price: '1' })
+      .expect(401);
+    await anon.get('/api/v1/catalogue?includeInactive=true').expect(401);
+    await anon.get('/api/v1/admin/receipts').expect(401);
+    await anon.post('/api/v1/sheets/retry').set(CSRF).expect(401);
+
+    // Normal receipt user can still quote, preview PDF, and create a receipt.
+    const q = await anon
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
+      .expect(200);
+    const created = await anon
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberName: 'Front Desk Member',
+        items: [{ catalogueItemId: itemId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        quoteHash: q.body.quoteHash,
+      })
+      .expect(201);
+    await anon
+      .post(`/api/v1/receipts/${created.body.id}/void`)
+      .set(CSRF)
+      .send({ reason: 'Unauthorized void' })
+      .expect(401);
+  });
+
+  it('rejects invalid credentials, enforces logout invalidation, rotates refresh tokens, and rejects expired tokens', async () => {
+    const agent = client(app);
+
+    await agent
+      .post('/api/v1/auth/login')
+      .set(CSRF)
+      .send({ identifier: TEST_ADMIN.username, password: 'WrongPassword!' })
+      .expect(401);
+    await agent
+      .post('/api/v1/auth/login')
+      .set(CSRF)
+      .send({ identifier: 'nonexistent', password: TEST_ADMIN.password })
+      .expect(401);
+
+    const loggedIn = await agent
+      .post('/api/v1/auth/login')
+      .set(CSRF)
+      .send({ identifier: TEST_ADMIN.email, password: TEST_ADMIN.password })
+      .expect(200);
+    expect(loggedIn.body).toMatchObject({
+      username: TEST_ADMIN.username,
+      email: TEST_ADMIN.email,
+      role: 'ADMIN',
+    });
+    const setCookies = loggedIn.headers['set-cookie'] as unknown as string[];
+    expect(setCookies.some((c) => c.includes('HttpOnly') && c.startsWith('bnb_access='))).toBe(true);
+    expect(setCookies.some((c) => c.includes('HttpOnly') && c.startsWith('bnb_refresh='))).toBe(true);
+
+    await agent.get('/api/v1/auth/me').expect(200);
+    await agent.post('/api/v1/auth/refresh').set(CSRF).expect(200);
+
+    // Expired access token must be rejected.
+    const expiredToken = jwt.sign(
+      {
+        sub: loggedIn.body.id,
+        username: TEST_ADMIN.username,
+        role: 'ADMIN',
+        sid: '00000000-0000-4000-8000-000000000000',
+        typ: 'access',
+      },
+      config.jwtAccessSecret,
+      { algorithm: 'HS256', expiresIn: -10 },
+    );
+    await client(app)
+      .get('/api/v1/auth/me')
+      .set('Cookie', `bnb_access=${expiredToken}`)
+      .expect(401);
+
+    // Logout must immediately invalidate both access and refresh cookies.
+    await agent.post('/api/v1/auth/logout').set(CSRF).expect(200);
+    await agent.get('/api/v1/auth/me').expect(401);
+    await agent.post('/api/v1/auth/refresh').set(CSRF).expect(401);
+  });
+
+  it('validates uploaded assets (PNG, JPEG, WebP), rejects executables, and preserves historical receipt snapshots', async () => {
+    const anon = client(app);
+
+    // Reject executable / non-image payloads even if Content-Type claims image/png.
+    await admin
+      .post('/api/v1/admin/assets?kind=LOGO')
+      .set(CSRF)
+      .set('Content-Type', 'image/png')
+      .send(Buffer.from('MZ\x90\x00fake-executable'))
+      .expect(415);
+    await admin
+      .post('/api/v1/admin/assets?kind=LOGO')
+      .set(CSRF)
+      .set('Content-Type', 'image/png')
+      .send(Buffer.from('<svg><script>alert(1)</script></svg>'))
+      .expect(415);
+
+    // Accept WebP upload, store non-base64 binary asset, and serve it cleanly.
+    const webp = await sharp({
+      create: { width: 4, height: 4, channels: 3, background: { r: 30, g: 26, b: 21 } },
+    })
+      .webp()
+      .toBuffer();
+    const uploaded = await admin
+      .post('/api/v1/admin/assets?kind=LOGO')
+      .set(CSRF)
+      .set('Content-Type', 'image/webp')
+      .send(webp)
+      .expect(201);
+    expect(uploaded.body.contentType).toBe('image/webp');
+    expect(uploaded.body.url).toMatch(/^\/assets\//);
+
+    const dbAsset = await prisma.mediaAsset.findUniqueOrThrow({
+      where: { id: uploaded.body.id },
+    });
+    expect(dbAsset.storageProvider).toBe('postgres');
+    expect(Buffer.from(dbAsset.data!).equals(webp)).toBe(true);
+
+    const served = await anon
+      .get(`/api/v1${uploaded.body.url}`)
+      .buffer(true)
+      .parse(binary)
+      .expect(200);
+    expect(served.headers['content-type']).toBe('image/webp');
+
+    // Issue receipt #1 under initial settings + WebP logo.
+    const q1 = await anon
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
+      .expect(200);
+    const r1 = await anon
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberName: 'History Member 1',
+        memberCode: 'H-01',
+        items: [{ catalogueItemId: itemId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        quoteHash: q1.body.quoteHash,
+      })
+      .expect(201);
+
+    const pdf1 = await anon
+      .get(`/api/v1/receipts/${r1.body.id}/pdf?format=thermal`)
+      .buffer(true)
+      .parse(binary)
+      .expect(200);
+    expect((pdf1.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+    // Admin updates business details, design fields, and removes logo.
+    await admin
+      .put('/api/v1/settings')
+      .set(CSRF)
+      .send({
+        businessName: 'BAR N BOX PRO',
+        address: 'New Address',
+        city: 'Salem',
+        state: 'Tamil Nadu',
+        pinCode: '636004',
+        phone: '(+91) 96457 84580',
+        email: 'desk@barnbox.com',
+        headerText: 'Strength & Conditioning',
+        receiptHeading: 'BNB SALEM',
+        validityLabel: 'VALID UNTIL',
+        thankYouMessage: 'Train hard!',
+        receiptPrefix: 'ADM',
+        receiptFooter: 'www.barnbox.com',
+        showLogo: true,
+        gstEnabled: false,
+        pricesIncludeGst: true,
+      })
+      .expect(200);
+    await admin.delete('/api/v1/admin/assets/LOGO').set(CSRF).expect(200);
+
+    // Issue receipt #2 under updated settings.
+    const q2 = await anon
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
+      .expect(200);
+    const r2 = await anon
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberName: 'History Member 2',
+        memberCode: 'H-02',
+        items: [{ catalogueItemId: itemId, quantity: 1 }],
+        paymentMethod: 'UPI',
+        upiId: 'member2@okaxis',
+        quoteHash: q2.body.quoteHash,
+      })
+      .expect(201);
+
+    // Receipt #1 keeps its original snapshot; Receipt #2 carries the updated business/design snapshot.
+    const r1Again = await anon.get(`/api/v1/receipts/${r1.body.id}`).expect(200);
+    expect(r1Again.body.issuer.businessName).toBe('BAR N BOX');
+    expect(r1Again.body.issuer.logoUrl).toBe(uploaded.body.url);
+    expect(r2.body.issuer.businessName).toBe('BAR N BOX PRO');
+    expect(r2.body.issuer.city).toBe('Salem');
+    expect(r2.body.issuer.validityLabel).toBe('VALID UNTIL');
+    expect(r2.body.issuer.logoUrl).toBeNull();
+
+    // Admin Saved Receipts search & pagination works.
+    const filtered = await admin
+      .get('/api/v1/admin/receipts')
+      .query({ q: 'History Member 2', page: 1, pageSize: 10 })
+      .expect(200);
+    expect(filtered.body.total).toBe(1);
+    expect(filtered.body.data[0].receiptNumber).toBe(r2.body.receiptNumber);
+  });
+});

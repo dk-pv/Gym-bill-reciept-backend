@@ -10,7 +10,7 @@ import {
   MIGRATIONS,
   PrismaService,
 } from '../src/database/prisma.service.js';
-import { binary, client, createApp, CSRF, key, png } from './helpers.js';
+import { adminClient, binary, createApp, CSRF, key, png } from './helpers.js';
 
 type Agent = TestAgent;
 
@@ -98,7 +98,7 @@ describe('Billing (e2e)', () => {
   beforeAll(async () => {
     app = await createApp();
     prisma = app.get(PrismaService);
-    agent = client(app);
+    agent = await adminClient(app);
     // As the migration left them, before the tests replace them with test details.
     seeded = await prisma.gymSettings.findUnique({ where: { id: 1 } });
     monthly = await addItem({
@@ -432,8 +432,78 @@ describe('Billing (e2e)', () => {
         simpleReceipt({ amountReceived: '2000' }),
       ).expect(201);
       expect(change.body.changeDue).toBe('500');
+      expect(change.body.showPaymentDetails).toBe(true);
       const free = await issue(simpleReceipt({ discount: '1500' })).expect(201);
       expect(free.body.total).toBe('0');
+    });
+
+    it('validates and stores Card, UPI, and showPaymentDetails dynamically', async () => {
+      // Card: requires cardType and exact 4 numeric digits; rejects UPI or cash-change fields.
+      for (const cardType of ['VISA', 'MASTERCARD', 'RUPAY', 'AMEX', 'OTHER']) {
+        const cardRes = await issue(
+          simpleReceipt({
+            paymentMethod: 'CARD',
+            cardType,
+            cardLastFour: '4242',
+          }),
+        ).expect(201);
+        expect(cardRes.body.cardType).toBe(cardType);
+        expect(cardRes.body.cardLastFour).toBe('4242');
+        expect(cardRes.body.upiId).toBeNull();
+        expect(cardRes.body.changeDue).toBe('0');
+      }
+      await issue(simpleReceipt({ paymentMethod: 'CARD' })).expect(400);
+      await issue(
+        simpleReceipt({ paymentMethod: 'CARD', cardType: 'VISA', cardLastFour: '42a2' }),
+      ).expect(400);
+      await issue(
+        simpleReceipt({ paymentMethod: 'CARD', cardType: 'VISA', cardLastFour: '424' }),
+      ).expect(400);
+      await issue(
+        simpleReceipt({
+          paymentMethod: 'CARD',
+          cardType: 'VISA',
+          cardLastFour: '4242',
+          upiId: 'name@okaxis',
+        }),
+      ).expect(400);
+
+      // UPI: trims whitespace, validates format, rejects missing/invalid UPI or card fields.
+      const upiRes = await issue(
+        simpleReceipt({
+          paymentMethod: 'UPI',
+          upiId: '  name@okaxis  ',
+          showPaymentDetails: false,
+        }),
+      ).expect(201);
+      expect(upiRes.body.upiId).toBe('name@okaxis');
+      expect(upiRes.body.showPaymentDetails).toBe(false);
+      expect(upiRes.body.cardType).toBeNull();
+      expect(upiRes.body.cardLastFour).toBeNull();
+
+      await issue(simpleReceipt({ paymentMethod: 'UPI' })).expect(400);
+      await issue(simpleReceipt({ paymentMethod: 'UPI', upiId: '   ' })).expect(400);
+      await issue(simpleReceipt({ paymentMethod: 'UPI', upiId: 'invalid-upi' })).expect(400);
+      await issue(
+        simpleReceipt({
+          paymentMethod: 'UPI',
+          upiId: 'name@okaxis',
+          cardType: 'VISA',
+          cardLastFour: '4242',
+        }),
+      ).expect(400);
+
+      // Cash rejects card/UPI fields.
+      await issue(
+        simpleReceipt({ paymentMethod: 'CASH', cardLastFour: '4242' }),
+      ).expect(400);
+      await issue(
+        simpleReceipt({ paymentMethod: 'CASH', upiId: 'name@okaxis' }),
+      ).expect(400);
+
+      // Draft and saved PDFs still succeed when showPaymentDetails is false.
+      const pdfHidden = await pdf(upiRes.body.id, 'thermal');
+      expect((pdfHidden.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
     });
 
     it('applies GST only in GST mode, inclusive and exclusive', async () => {

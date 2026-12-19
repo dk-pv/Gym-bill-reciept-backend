@@ -15,6 +15,7 @@ import { ApiTags } from '@nestjs/swagger';
 import type { Prisma, SheetSyncStatus } from '../generated/prisma/client.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { AppConfig } from '../config.js';
+import { Roles } from '../auth/auth.guard.js';
 import { describeError } from '../common/http.js';
 import type { Decimal } from '../common/money.js';
 import { istDate } from '../receipts/numbering.js';
@@ -487,6 +488,7 @@ export class SheetsController {
 
   /** Retries failed receipts (after fixing the cause) and waiting ones, now. */
   @Post('retry')
+  @Roles('ADMIN')
   @HttpCode(200)
   retry() {
     return this.sheets.retry();

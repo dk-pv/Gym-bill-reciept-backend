@@ -10,7 +10,11 @@ import {
   Module,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
+  PayloadTooLargeException,
+  Post,
   Put,
+  Query,
   StreamableFile,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
@@ -18,6 +22,8 @@ import { ApiBody, ApiConsumes, ApiProduces, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import {
   IsBoolean,
+  IsEmail,
+  IsEnum,
   IsOptional,
   IsString,
   Length,
@@ -25,9 +31,12 @@ import {
   MaxLength,
   ValidateBy,
 } from 'class-validator';
+import { Roles } from '../auth/auth.guard.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
+import { AssetKind } from '../generated/prisma/enums.js';
 import { assertDrawableImage } from '../receipts/receipt-pdf.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
+import { StorageService } from '../storage/storage.service.js';
 
 export const PHONE_PATTERN = /^\+?[0-9]{10,13}$/;
 /** The business phone as printed, e.g. "(+91) 96457 84580". */
@@ -59,11 +68,17 @@ class GymSettingsDto {
   @IsString() @Length(1, 120) @ReceiptText() businessName: string;
   /** Printed as written; line breaks are kept. */
   @IsString() @Length(1, 500) @ReceiptText(true) address: string;
+  @IsOptional() @IsString() @Length(1, 80) @ReceiptText() city?: string;
+  @IsOptional() @IsString() @Length(1, 80) @ReceiptText() state?: string;
+  @IsOptional() @Matches(/^[A-Za-z0-9 -]{3,12}$/) pinCode?: string;
   @IsOptional()
   @Matches(DISPLAY_PHONE, {
     message: 'phone must be 10-13 digits, optionally with + ( ) spaces or -',
   })
   phone?: string;
+  @IsOptional() @IsEmail() @MaxLength(160) @ReceiptText() email?: string;
+  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) headerText?: string;
+  @IsOptional() @IsString() @MaxLength(120) @ReceiptText() receiptHeading?: string;
   /** 1-4 characters keeps "PREF/26-27/00001" within GST's 16-character invoice number limit. */
   @Matches(/^[A-Z0-9]{1,4}$/, {
     message: 'receiptPrefix must be 1-4 uppercase letters or digits',
@@ -71,6 +86,9 @@ class GymSettingsDto {
   receiptPrefix: string;
   /** Printed centred; line breaks are kept. */
   @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) receiptFooter?: string;
+  @IsOptional() @IsString() @Length(1, 60) @ReceiptText() validityLabel?: string;
+  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) thankYouMessage?: string;
+  @IsOptional() @IsBoolean() showLogo?: boolean;
   /** Leave false until the GST registration has been verified (see docs/GST.md). */
   @IsBoolean() gstEnabled: boolean;
   @IsOptional() @IsGstin() gstin?: string;
@@ -79,24 +97,58 @@ class GymSettingsDto {
   @IsBoolean() pricesIncludeGst: boolean;
 }
 
+class AssetKindQuery {
+  @IsEnum(AssetKind) kind: AssetKind;
+}
+
+function assetUrlFor(
+  asset: { id: string; publicUrl: string | null } | null | undefined,
+): string | null {
+  if (!asset) return null;
+  return asset.publicUrl || `/assets/${asset.id}`;
+}
+
 @ApiTags('settings')
 @Controller('settings')
 export class SettingsController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+
+  private async getWithAssets() {
+    const settings = await this.prisma.gymSettings.findUnique({
+      where: { id: 1 },
+      include: {
+        logoAsset: { select: { id: true, publicUrl: true } },
+        headerImageAsset: { select: { id: true, publicUrl: true } },
+        receiptAsset: { select: { id: true, publicUrl: true } },
+      },
+    });
+    if (!settings) {
+      throw new NotFoundException('Gym settings have not been configured yet');
+    }
+    const { logoAsset, headerImageAsset, receiptAsset, ...base } = settings;
+    return {
+      ...base,
+      logoUrl:
+        assetUrlFor(logoAsset) ??
+        (base.logoSha256 ? `/logos/${base.logoSha256}` : null),
+      headerImageUrl: assetUrlFor(headerImageAsset),
+      receiptAssetUrl: assetUrlFor(receiptAsset),
+      storageMode: this.storage.usesObjectStorage ? 's3' : 'postgres',
+    };
+  }
 
   /** Business details printed on receipts. 404 until configured. */
   @Get()
-  async get() {
-    const settings = await this.prisma.gymSettings.findUnique({
-      where: { id: 1 },
-    });
-    if (!settings)
-      throw new NotFoundException('Gym settings have not been configured yet');
-    return settings;
+  get() {
+    return this.getWithAssets();
   }
 
   /** Creates or replaces the business details. Affects only receipts issued afterwards. */
   @Put()
+  @Roles('ADMIN')
   async put(@Body() dto: GymSettingsDto) {
     if (dto.gstEnabled && (!dto.gstin || !dto.gstLegalName)) {
       throw new BadRequestException(
@@ -119,29 +171,42 @@ export class SettingsController {
     const data = {
       businessName: dto.businessName,
       address: dto.address,
+      city: dto.city?.trim() || null,
+      state: dto.state?.trim() || null,
+      pinCode: dto.pinCode?.trim() || null,
+      phone: dto.phone ?? null,
+      email: dto.email?.trim() || null,
+      headerText: dto.headerText?.trim() || null,
+      receiptHeading: dto.receiptHeading?.trim() || null,
       receiptPrefix: dto.receiptPrefix,
+      receiptFooter: dto.receiptFooter ?? null,
+      validityLabel: dto.validityLabel?.trim() || 'MEMBERSHIP VALID THRU',
+      thankYouMessage: dto.thankYouMessage?.trim() || null,
+      showLogo: dto.showLogo ?? true,
       gstEnabled: dto.gstEnabled,
       pricesIncludeGst: dto.pricesIncludeGst,
-      phone: dto.phone ?? null,
-      receiptFooter: dto.receiptFooter ?? null,
       gstin: dto.gstin ?? null,
       gstLegalName: dto.gstLegalName ?? null,
     };
-    // The logo is managed by its own endpoints and kept as it is.
-    return this.prisma.gymSettings.upsert({
+    await this.prisma.gymSettings.upsert({
       where: { id: 1 },
       create: { id: 1, ...data },
       update: data,
     });
+    return this.getWithAssets();
   }
 
   /** Sets the logo printed on receipts issued from now on. Body: the PNG or JPEG file itself. */
   @Put('logo')
+  @Roles('ADMIN')
   // Logos are kept forever (receipts point at them), so uploads are rationed.
   @Throttle({ default: { limit: 10, ttl: 3_600_000 } })
   @ApiConsumes('image/png', 'image/jpeg')
   @ApiBody({ schema: { type: 'string', format: 'binary' } })
   async putLogo(@Body() body: Buffer) {
+    if (Buffer.isBuffer(body) && body.length > 204_800) {
+      throw new PayloadTooLargeException('Logo must be 200 KB or smaller');
+    }
     const contentType = Buffer.isBuffer(body) ? imageType(body) : undefined;
     if (!contentType) {
       throw new UnsupportedMediaTypeException(
@@ -166,20 +231,23 @@ export class SettingsController {
       data: [{ sha256, contentType, data: new Uint8Array(body) }],
       skipDuplicates: true,
     });
-    return this.prisma.gymSettings.update({
+    await this.prisma.gymSettings.update({
       where: { id: 1 },
-      data: { logoSha256: sha256 },
+      data: { logoSha256: sha256, logoAssetId: null },
     });
+    return this.getWithAssets();
   }
 
   /** Stops printing a logo on new receipts. Receipts already issued keep theirs. */
   @Delete('logo')
+  @Roles('ADMIN')
   async deleteLogo() {
     try {
-      return await this.prisma.gymSettings.update({
+      await this.prisma.gymSettings.update({
         where: { id: 1 },
-        data: { logoSha256: null },
+        data: { logoSha256: null, logoAssetId: null },
       });
+      return this.getWithAssets();
     } catch (e) {
       if (isPrismaError(e, 'P2025'))
         throw new NotFoundException(
@@ -230,6 +298,120 @@ function imageType(data: Buffer): 'image/png' | 'image/jpeg' | undefined {
 }
 
 @ApiTags('settings')
+@Controller('admin/assets')
+@Roles('ADMIN')
+export class AdminAssetsController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+
+  /** Upload PNG, JPG, JPEG, or WebP for LOGO, HEADER_IMAGE, or RECEIPT_ASSET. */
+  @Post()
+  @Throttle({ default: { limit: 20, ttl: 3_600_000 } })
+  @ApiConsumes('image/png', 'image/jpeg', 'image/webp')
+  @ApiBody({ schema: { type: 'string', format: 'binary' } })
+  async upload(@Query() query: AssetKindQuery, @Body() body: Buffer) {
+    const validated = await this.storage.validateImage(body);
+    const settings = await this.prisma.gymSettings.findUnique({
+      where: { id: 1 },
+      select: { id: true },
+    });
+    if (!settings) {
+      throw new ConflictException('Save business details before uploading');
+    }
+    const stored = await this.storage.putObject(
+      query.kind,
+      validated.sha256,
+      validated.contentType,
+      body,
+    );
+    const asset = await this.prisma.mediaAsset.create({
+      data: {
+        sha256: validated.sha256,
+        kind: query.kind,
+        contentType: validated.contentType,
+        sizeBytes: validated.sizeBytes,
+        storageProvider: stored.storageProvider,
+        storageKey: stored.storageKey,
+        publicUrl: stored.publicUrl,
+        data: stored.data,
+      },
+      select: {
+        id: true,
+        kind: true,
+        contentType: true,
+        sizeBytes: true,
+        storageProvider: true,
+        publicUrl: true,
+      },
+    });
+    const patch =
+      query.kind === AssetKind.LOGO
+        ? { logoAssetId: asset.id, logoSha256: null }
+        : query.kind === AssetKind.HEADER_IMAGE
+          ? { headerImageAssetId: asset.id }
+          : { receiptAssetId: asset.id };
+    await this.prisma.gymSettings.update({ where: { id: 1 }, data: patch });
+    return {
+      ...asset,
+      url: asset.publicUrl || `/assets/${asset.id}`,
+    };
+  }
+
+  /** Unlinks an asset slot from new receipts while keeping historical asset records intact. */
+  @Delete(':kind')
+  async remove(@Param('kind') kindRaw: string) {
+    if (!Object.values(AssetKind).includes(kindRaw as AssetKind)) {
+      throw new BadRequestException(
+        'kind must be LOGO, HEADER_IMAGE, or RECEIPT_ASSET',
+      );
+    }
+    const kind = kindRaw as AssetKind;
+    const patch =
+      kind === AssetKind.LOGO
+        ? { logoAssetId: null, logoSha256: null }
+        : kind === AssetKind.HEADER_IMAGE
+          ? { headerImageAssetId: null }
+          : { receiptAssetId: null };
+    try {
+      await this.prisma.gymSettings.update({ where: { id: 1 }, data: patch });
+      return { ok: true };
+    } catch (e) {
+      if (isPrismaError(e, 'P2025')) {
+        throw new NotFoundException('Gym settings have not been configured yet');
+      }
+      throw e;
+    }
+  }
+}
+
+@ApiTags('settings')
+@Controller('assets')
+export class AssetsController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: StorageService,
+  ) {}
+
+  @Get(':id')
+  @Header('Cache-Control', 'public, max-age=31536000, immutable')
+  @Header('Cross-Origin-Resource-Policy', 'cross-origin')
+  async get(@Param('id', ParseUUIDPipe) id: string) {
+    const asset = await this.prisma.mediaAsset.findUnique({ where: { id } });
+    if (!asset) throw new NotFoundException('Asset not found');
+    const buffer =
+      asset.storageProvider === 's3'
+        ? await this.storage.getObject(asset.storageKey)
+        : asset.data
+          ? Buffer.from(asset.data)
+          : null;
+    if (!buffer) throw new NotFoundException('Asset data not found');
+    return new StreamableFile(buffer, { type: asset.contentType });
+  }
+}
+
+@ApiTags('settings')
 @Controller('logos')
 export class LogosController {
   constructor(private readonly prisma: PrismaService) {}
@@ -250,5 +432,12 @@ export class LogosController {
   }
 }
 
-@Module({ controllers: [SettingsController, LogosController] })
+@Module({
+  controllers: [
+    SettingsController,
+    AdminAssetsController,
+    AssetsController,
+    LogosController,
+  ],
+})
 export class SettingsModule {}
