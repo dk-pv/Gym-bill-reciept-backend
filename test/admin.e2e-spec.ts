@@ -89,7 +89,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .expect(401);
     await anon.get('/api/v1/catalogue?includeInactive=true').expect(401);
     await anon.get('/api/v1/admin/receipts').expect(401);
-    await anon.post('/api/v1/sheets/retry').set(CSRF).expect(401);
+    await anon.get('/api/v1/admin/dashboard').expect(401);
 
     // Normal receipt user can still quote, preview PDF, and create a receipt.
     const q = await anon
@@ -315,7 +315,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       totalPages: 1,
     });
 
-    // Search by receipt number & memberCode works, and filters (date, status, sheetStatus) work.
+    // Search by receipt number & memberCode works, and filters (date, status, paymentMethod) work.
     await admin
       .get('/api/v1/admin/receipts')
       .query({ q: r2.body.receiptNumber })
@@ -340,7 +340,6 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
         from: todayIst,
         to: todayIst,
         status: 'ISSUED',
-        sheetStatus: 'PENDING',
         page: 1,
         pageSize: 1,
       })
@@ -350,6 +349,32 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
         expect(res.body.total).toBeGreaterThanOrEqual(2);
         expect(res.body.totalPages).toBe(res.body.total);
       });
+
+    // Payment method filter returns only matching receipts.
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({ paymentMethod: 'UPI' })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.data.map((d: { id: string }) => d.id)).toContain(r2.body.id);
+        expect(
+          res.body.data.every((d: { paymentMethod: string }) => d.paymentMethod === 'UPI'),
+        ).toBe(true);
+      });
+
+    // Dashboard summary returns IST revenue, counts, and recent receipts.
+    const dash = await admin.get('/api/v1/admin/dashboard').expect(200);
+    expect(dash.body).toMatchObject({
+      today: { receiptCount: expect.any(Number), totalAmount: expect.any(String) },
+      month: { receiptCount: expect.any(Number), totalAmount: expect.any(String) },
+      members: {
+        total: expect.any(Number),
+        active: expect.any(Number),
+        expiringSoon: expect.any(Number),
+      },
+      recentReceipts: expect.any(Array),
+    });
+    expect(dash.body.today.receiptCount).toBeGreaterThanOrEqual(2);
 
     // Void r1 and filter by VOID status.
     await admin

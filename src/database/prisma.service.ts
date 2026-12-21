@@ -34,136 +34,341 @@ export const DB_NOT_SET_UP =
   'Apply the database migrations to the dedicated BAR N BOX database (backend docs/DEPLOYMENT.md).';
 export const DB_UNREACHABLE =
   'Cannot connect to the receipt database. Check that it is running and that DATABASE_URL is correct.';
+export const DB_POOL_EXHAUSTED =
+  'Database connection pool is exhausted. Please try again in a moment.';
+export const DB_TIMEOUT =
+  'Database connection timed out. Please try again.';
+export const DB_AUTH_FAILED =
+  'Database authentication failed. Check database credentials and configuration.';
 
-/**
- * A database problem only the operator can fix, or undefined. The log text names the missing
- * table or column, or the connection error code, never the error message (it can quote data).
- */
-const TRANSIENT_TAGS = new Set([
-  'connect timeout',
-  'pool wait timeout',
-  'query read timeout',
-  'connection terminated',
-  'connection error',
-  'starting up',
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'EPIPE',
-]);
-const TRANSIENT_PRISMA_CODES = new Set(['P1001', 'P1017', 'P2024', 'P2028']);
+export type DatabaseErrorCategory =
+  | 'schema_not_ready'
+  | 'pool_exhausted'
+  | 'connection_timeout'
+  | 'auth_failed'
+  | 'database_unavailable';
+
+export interface DatabaseProblem {
+  category: DatabaseErrorCategory;
+  database: 'up' | 'down';
+  message: string;
+  log: string;
+  transient: boolean;
+}
+
 const TRANSIENT_PG_CODES = new Set(['57P01', '57P02', '57P03']);
-const RETRY_DELAY_MS = 250;
+const RETRY_BASE_DELAY_MS = 200;
 
-/**
- * Inspects PostgreSQL / pg-pool / Prisma errors (including nested `.cause` and `AggregateError`)
- * and returns a short, credential-free operator tag for logging, or undefined for non-connection errors.
- */
-export function connectionErrorTag(e: unknown, depth = 0): string | undefined {
-  if (!e || typeof e !== 'object' || depth > 4) return undefined;
+interface InspectResult {
+  tag: string;
+  category: DatabaseErrorCategory;
+  transient: boolean;
+  missingTarget?: string;
+}
+
+function inspectConnectionError(
+  e: unknown,
+  depth = 0,
+): InspectResult | undefined {
+  if (!e || typeof e !== 'object' || depth > 5) return undefined;
   const err = e as {
     code?: unknown;
+    originalCode?: unknown;
+    kind?: unknown;
+    table?: unknown;
+    column?: unknown;
     message?: unknown;
+    originalMessage?: unknown;
     cause?: unknown;
     errors?: unknown;
+    meta?: { driverAdapterError?: unknown };
   };
-  if (typeof err.code === 'string') {
-    if (/^E[A-Z]+$/.test(err.code) || TRANSIENT_PG_CODES.has(err.code) || err.code === '57014') {
-      return err.code;
+
+  // Prisma 7 DriverAdapterError inside meta.driverAdapterError (or direct .cause object)
+  if (err.meta?.driverAdapterError) {
+    const nested = inspectConnectionError(err.meta.driverAdapterError, depth + 1);
+    if (nested) return nested;
+  }
+
+  // Adapter kind inspection
+  if (typeof err.kind === 'string') {
+    if (err.kind === 'TableDoesNotExist') {
+      const target = typeof err.table === 'string' ? `table ${err.table}` : 'a table';
+      return {
+        tag: err.kind,
+        category: 'schema_not_ready',
+        transient: false,
+        missingTarget: target,
+      };
+    }
+    if (err.kind === 'ColumnNotFound') {
+      const target = typeof err.column === 'string' ? `column ${err.column}` : 'a column';
+      return {
+        tag: err.kind,
+        category: 'schema_not_ready',
+        transient: false,
+        missingTarget: target,
+      };
+    }
+    if (err.kind === 'ConnectionClosed') {
+      return { tag: 'ECONNRESET', category: 'database_unavailable', transient: true };
+    }
+    if (err.kind === 'SocketTimeout') {
+      return { tag: 'ETIMEDOUT', category: 'connection_timeout', transient: true };
+    }
+    if (err.kind === 'TooManyConnections') {
+      return { tag: '53300', category: 'pool_exhausted', transient: true };
+    }
+    if (err.kind === 'AuthenticationFailed' || err.kind === 'DatabaseAccessDenied') {
+      return { tag: err.kind, category: 'auth_failed', transient: false };
+    }
+    if (err.kind === 'DatabaseDoesNotExist') {
+      return { tag: '3D000', category: 'database_unavailable', transient: false };
+    }
+    if (err.kind === 'DatabaseNotReachable') {
+      return { tag: 'DatabaseNotReachable', category: 'database_unavailable', transient: false };
+    }
+    if (err.kind === 'TlsConnectionError') {
+      return { tag: 'TlsConnectionError', category: 'database_unavailable', transient: false };
     }
   }
-  const causeTag = connectionErrorTag(err.cause, depth + 1);
-  if (typeof err.message === 'string') {
-    if (err.message.includes('timeout exceeded when trying to connect')) {
-      return causeTag ? `pool wait timeout: ${causeTag}` : 'pool wait timeout';
+
+  const code =
+    typeof err.originalCode === 'string'
+      ? err.originalCode
+      : typeof err.code === 'string'
+        ? err.code
+        : undefined;
+
+  if (code) {
+    if (code === '42P01') {
+      return {
+        tag: '42P01',
+        category: 'schema_not_ready',
+        transient: false,
+        missingTarget: typeof err.table === 'string' ? `table ${err.table}` : 'a table',
+      };
+    }
+    if (code === '42703') {
+      return {
+        tag: '42703',
+        category: 'schema_not_ready',
+        transient: false,
+        missingTarget: typeof err.column === 'string' ? `column ${err.column}` : 'a column',
+      };
+    }
+    if (code === '53300') {
+      return { tag: '53300', category: 'pool_exhausted', transient: true };
+    }
+    if (code === '57014') {
+      return { tag: '57014', category: 'connection_timeout', transient: true };
+    }
+    if (code === '28P01' || code === '28000') {
+      return { tag: code, category: 'auth_failed', transient: false };
+    }
+    if (code === '3D000') {
+      return { tag: '3D000', category: 'database_unavailable', transient: false };
+    }
+    if (TRANSIENT_PG_CODES.has(code) || code.startsWith('08')) {
+      return { tag: code, category: 'database_unavailable', transient: true };
+    }
+    if (code === 'ETIMEDOUT') {
+      return { tag: 'ETIMEDOUT', category: 'connection_timeout', transient: true };
+    }
+    if (code === 'ECONNRESET' || code === 'EPIPE') {
+      return { tag: code, category: 'database_unavailable', transient: true };
+    }
+    if (/^E[A-Z]+$/.test(code)) {
+      return { tag: code, category: 'database_unavailable', transient: false };
+    }
+  }
+
+  const causeInfo = inspectConnectionError(err.cause, depth + 1);
+  const msg =
+    typeof err.message === 'string'
+      ? err.message
+      : typeof err.originalMessage === 'string'
+        ? err.originalMessage
+        : undefined;
+
+  if (msg) {
+    if (msg.includes('timeout exceeded when trying to connect')) {
+      return {
+        tag: causeInfo ? `pool wait timeout: ${causeInfo.tag}` : 'pool wait timeout',
+        category: 'pool_exhausted',
+        transient: true,
+      };
     }
     if (
-      err.message.includes('Connection terminated due to connection timeout') ||
-      err.message.includes('connection timeout')
+      msg.includes('Connection terminated due to connection timeout') ||
+      msg.includes('connection timeout')
     ) {
-      return causeTag ? `connect timeout: ${causeTag}` : 'connect timeout';
+      return {
+        tag: causeInfo ? `connect timeout: ${causeInfo.tag}` : 'connect timeout',
+        category: 'connection_timeout',
+        transient: true,
+      };
     }
-    if (err.message.includes('Query read timeout')) {
-      return 'query read timeout';
+    if (msg.includes('Query read timeout')) {
+      return { tag: 'query read timeout', category: 'connection_timeout', transient: true };
     }
-    if (err.message.includes('timeout expired')) {
-      return 'timeout expired';
+    if (msg.includes('timeout expired')) {
+      return { tag: 'timeout expired', category: 'connection_timeout', transient: true };
     }
-    if (err.message.includes('Connection terminated unexpectedly')) {
-      return 'connection terminated';
+    if (msg.includes('Connection terminated unexpectedly')) {
+      return { tag: 'connection terminated', category: 'database_unavailable', transient: true };
     }
-    if (err.message.includes('Client has encountered a connection error')) {
-      return causeTag ? `connection error: ${causeTag}` : 'connection error';
+    if (msg.includes('Client has encountered a connection error')) {
+      return {
+        tag: causeInfo ? `connection error: ${causeInfo.tag}` : 'connection error',
+        category: 'database_unavailable',
+        transient: true,
+      };
     }
-    if (err.message.includes('the database system is starting up')) {
-      return 'starting up';
+    if (msg.includes('the database system is starting up')) {
+      return { tag: 'starting up', category: 'database_unavailable', transient: true };
     }
   }
-  if (causeTag) return causeTag;
+
+  if (causeInfo) return causeInfo;
   if (Array.isArray(err.errors)) {
     for (const inner of err.errors) {
-      const tag = connectionErrorTag(inner, depth + 1);
-      if (tag) return tag;
+      const innerInfo = inspectConnectionError(inner, depth + 1);
+      if (innerInfo) return innerInfo;
     }
   }
   return undefined;
 }
 
-export function isTransientDatabaseError(e: unknown): boolean {
-  if (e instanceof Prisma.PrismaClientKnownRequestError) {
-    if (TRANSIENT_PRISMA_CODES.has(e.code)) return true;
-    const causeTag = connectionErrorTag(e.meta?.driverAdapterError);
-    return !!causeTag && TRANSIENT_TAGS.has(causeTag.split(':')[0]);
-  }
-  const tag = connectionErrorTag(e);
-  return !!tag && TRANSIENT_TAGS.has(tag.split(':')[0]);
+/**
+ * Inspects PostgreSQL / pg-pool / Prisma 7 errors (including nested `.cause`, `driverAdapterError`,
+ * and `AggregateError`) and returns a short, credential-free operator tag for logging.
+ */
+export function connectionErrorTag(e: unknown): string | undefined {
+  return inspectConnectionError(e)?.tag;
 }
 
-export function databaseProblem(e: unknown) {
+export function isTransientDatabaseError(e: unknown): boolean {
+  if (e instanceof Prisma.PrismaClientKnownRequestError) {
+    if (e.code === 'P1001' || e.code === 'P1017' || e.code === 'P2024' || e.code === 'P2028') {
+      return true;
+    }
+    return inspectConnectionError(e)?.transient ?? false;
+  }
+  return inspectConnectionError(e)?.transient ?? false;
+}
+
+function problemForCategory(
+  category: DatabaseErrorCategory,
+  log: string,
+  transient: boolean,
+): DatabaseProblem {
+  const map: Record<DatabaseErrorCategory, { database: 'up' | 'down'; message: string }> = {
+    schema_not_ready: { database: 'up', message: DB_NOT_SET_UP },
+    pool_exhausted: { database: 'down', message: DB_POOL_EXHAUSTED },
+    connection_timeout: { database: 'down', message: DB_TIMEOUT },
+    auth_failed: { database: 'down', message: DB_AUTH_FAILED },
+    database_unavailable: { database: 'down', message: DB_UNREACHABLE },
+  };
+  return { category, ...map[category], log, transient };
+}
+
+export function databaseProblem(e: unknown): DatabaseProblem | undefined {
+  const nested = inspectConnectionError(e);
   if (e instanceof Prisma.PrismaClientKnownRequestError) {
     if (e.code === 'P2021' || e.code === 'P2022') {
-      const cause = (
+      const adapterCause = (
         e.meta?.driverAdapterError as
           | { cause?: { table?: string; column?: string } }
           | undefined
       )?.cause;
-      const what = cause?.table
-        ? `table ${cause.table}`
-        : cause?.column
-          ? `column ${cause.column}`
-          : 'a table or column';
-      return {
-        message: DB_NOT_SET_UP,
-        log: `database not set up: ${what} is missing (${e.code}). Apply the migrations.`,
-      };
+      const what =
+        nested?.missingTarget ??
+        (adapterCause?.table
+          ? `table ${adapterCause.table}`
+          : adapterCause?.column
+            ? `column ${adapterCause.column}`
+            : 'a table or column');
+      return problemForCategory(
+        'schema_not_ready',
+        `database not set up: ${what} is missing (${e.code}). Apply the migrations.`,
+        false,
+      );
     }
-    // Network errors (ECONNREFUSED, ENOTFOUND, ETIMEDOUT, ...) and Prisma's connection/pool/tx timeouts.
-    if (/^(E[A-Z]+|P1\d{3}|P2024|P2028)$/.test(e.code)) {
-      const causeTag = connectionErrorTag(e.meta?.driverAdapterError);
-      return {
-        message: DB_UNREACHABLE,
-        log: causeTag
-          ? `database unreachable (${e.code}: ${causeTag})`
-          : `database unreachable (${e.code})`,
-      };
+    if (nested?.category === 'schema_not_ready') {
+      const what = nested.missingTarget ?? 'a table or column';
+      return problemForCategory(
+        'schema_not_ready',
+        `database not set up: ${what} is missing (${e.code}). Apply the migrations.`,
+        false,
+      );
+    }
+    if (e.code === 'P1000') {
+      return problemForCategory('auth_failed', 'database unreachable (P1000: auth failed)', false);
+    }
+    if (e.code === 'P2024' || e.code === 'P2037') {
+      return problemForCategory(
+        'pool_exhausted',
+        nested ? `database unreachable (${e.code}: ${nested.tag})` : `database unreachable (${e.code})`,
+        true,
+      );
+    }
+    if (e.code === 'P1002' || e.code === 'P1008' || e.code === 'P2028') {
+      return problemForCategory(
+        'connection_timeout',
+        nested ? `database unreachable (${e.code}: ${nested.tag})` : `database unreachable (${e.code})`,
+        true,
+      );
+    }
+    if (/^(E[A-Z]+|P1\d{3})$/.test(e.code)) {
+      const category = nested?.category ?? 'database_unavailable';
+      const transient = nested?.transient ?? (e.code === 'P1001' || e.code === 'P1017');
+      return problemForCategory(
+        category,
+        nested ? `database unreachable (${e.code}: ${nested.tag})` : `database unreachable (${e.code})`,
+        transient,
+      );
+    }
+    // P2010 / P2039 wrap PostgreSQL driver / adapter errors via meta.driverAdapterError
+    if (nested) {
+      return problemForCategory(
+        nested.category,
+        `database unreachable (${e.code}: ${nested.tag})`,
+        nested.transient,
+      );
     }
     return undefined;
   }
-  const tag = connectionErrorTag(e);
-  if (tag) {
-    return { message: DB_UNREACHABLE, log: `database unreachable (${tag})` };
+  if (nested) {
+    if (nested.category === 'schema_not_ready') {
+      return problemForCategory(
+        'schema_not_ready',
+        `database not set up: ${nested.missingTarget ?? 'a table or column'} is missing (${nested.tag}). Apply the migrations.`,
+        false,
+      );
+    }
+    return problemForCategory(
+      nested.category,
+      `database unreachable (${nested.tag})`,
+      nested.transient,
+    );
   }
   return undefined;
 }
 
 export const POOL_CONFIG = {
   max: Math.min(20, Math.max(2, Number(process.env.PG_POOL_MAX) || 5)),
-  connectionTimeoutMillis: 10_000,
-  idleTimeoutMillis: 65_000,
-  maxLifetimeSeconds: 300,
+  // 15 s covers Neon serverless cold wake-up + TLS verify-full + SCRAM handshake.
+  connectionTimeoutMillis: 15_000,
+  // 15 s closes idle sockets in pg.Pool before Neon/NAT silently resets them (30-60 s),
+  // eliminating idle ECONNRESET drops while keeping Neon -pooler warm during active bursts.
+  idleTimeoutMillis: 15_000,
+  maxLifetimeSeconds: 180,
+  allowExitOnIdle: false,
   keepAlive: true,
-  keepAliveInitialDelayMillis: 10_000,
-  query_timeout: 15_000,
-  statement_timeout: 15_000,
+  keepAliveInitialDelayMillis: 5_000,
+  query_timeout: 20_000,
+  statement_timeout: 20_000,
 } as const;
 
 export function createPgPool(connectionString: string): pg.Pool {
@@ -172,12 +377,6 @@ export function createPgPool(connectionString: string): pg.Pool {
     ...POOL_CONFIG,
   });
 }
-
-export const pgAdapter = (connectionString: string) =>
-  new PrismaPg(createPgPool(connectionString), {
-    schema: DB_SCHEMA,
-    disposeExternalPool: true,
-  });
 
 @Injectable()
 export class PrismaService
@@ -205,14 +404,22 @@ export class PrismaService
     this.pool = pool;
   }
 
+  poolStats() {
+    return {
+      totalCount: this.pool.totalCount,
+      idleCount: this.pool.idleCount,
+      waitingCount: this.pool.waitingCount,
+    };
+  }
+
   /**
-   * Executes an idempotent read operation with a single bounded retry on transient
-   * connection drops or handshake timeouts so brief Neon cold-start blips recover cleanly.
+   * Executes an idempotent read operation with bounded jittered retries on transient
+   * connection drops, pool wait timeouts, or handshake timeouts.
    */
   async withRetry<T>(
     fn: () => Promise<T>,
-    maxRetries = 1,
-    delayMs = RETRY_DELAY_MS,
+    maxRetries = 2,
+    delayMs = RETRY_BASE_DELAY_MS,
   ): Promise<T> {
     let attempt = 0;
     while (true) {
@@ -225,7 +432,8 @@ export class PrismaService
         attempt++;
         const tag = connectionErrorTag(e) ?? 'transient error';
         this.log.warn(`Retrying read after ${tag} (attempt ${attempt}/${maxRetries})`);
-        await new Promise((r) => setTimeout(r, delayMs * attempt));
+        const jitter = delayMs > 0 ? Math.floor(Math.random() * 50) : 0;
+        await new Promise((r) => setTimeout(r, delayMs * attempt + jitter));
       }
     }
   }
@@ -263,11 +471,13 @@ export class PrismaService
           }). Requests that need it answer 503. Apply the migrations to the dedicated database (docs/DEPLOYMENT.md).`,
         );
       }
-      const others = await this.$queryRaw<{ schema: string; tables: number }[]>`
-        SELECT table_schema AS schema, count(*)::int AS tables
-        FROM information_schema.tables
-        WHERE table_schema NOT IN (${DB_SCHEMA}, 'information_schema') AND table_schema NOT LIKE 'pg\\_%'
-        GROUP BY table_schema ORDER BY table_schema`;
+      const others = await this.withRetry(() =>
+        this.$queryRaw<{ schema: string; tables: number }[]>`
+          SELECT table_schema AS schema, count(*)::int AS tables
+          FROM information_schema.tables
+          WHERE table_schema NOT IN (${DB_SCHEMA}, 'information_schema') AND table_schema NOT LIKE 'pg\\_%'
+          GROUP BY table_schema ORDER BY table_schema`,
+      );
       if (others.length) {
         this.log.warn(
           `This database also holds other apps' tables (${others
@@ -277,16 +487,18 @@ export class PrismaService
       }
     } catch (e) {
       const problem = databaseProblem(e);
+      const code =
+        e instanceof Prisma.PrismaClientKnownRequestError ? ` (${e.code})` : '';
       this.log.error(
         problem
-          ? `${DB_UNREACHABLE} (${problem.log})`
-          : `Database check failed: ${e instanceof Error ? e.name : typeof e}`,
+          ? `${problem.message} (${problem.log})`
+          : `Database check failed: ${e instanceof Error ? e.name : typeof e}${code}`,
       );
     }
   }
 
   async onModuleDestroy() {
-    await this.$disconnect();
+    await this.$disconnect().catch(() => {});
     if (!this.pool.ended && !this.pool.ending) {
       await this.pool.end().catch(() => {});
     }

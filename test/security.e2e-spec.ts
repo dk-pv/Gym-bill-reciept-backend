@@ -1,7 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppConfig } from '../src/config.js';
-import { PrismaService } from '../src/database/prisma.service.js';
+import {
+  DB_AUTH_FAILED,
+  DB_POOL_EXHAUSTED,
+  DB_TIMEOUT,
+  PrismaService,
+} from '../src/database/prisma.service.js';
+import { Prisma } from '../src/generated/prisma/client.js';
 import { RATE_LIMIT } from '../src/app.module.js';
 import { adminClient, client, createApp, CSRF } from './helpers.js';
 
@@ -161,5 +167,131 @@ describe('Security without login (e2e)', () => {
     expect(res.headers['cache-control']).toBe('no-store');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect(res.headers['x-powered-by']).toBeUndefined();
+  });
+
+  it('recovers /auth/refresh from transient DB drop and never invalidates valid sessions during a temporary outage', async () => {
+    const admin = await adminClient(app);
+    const prisma = app.get(PrismaService);
+
+    // 1) Transient DB termination on first lookup recovers via withRetry without losing session
+    const spyOnce = vi
+      .spyOn(prisma.adminSession, 'findUnique')
+      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+    try {
+      await admin.post('/api/v1/auth/refresh').set(CSRF).expect(200);
+      expect(spyOnce).toHaveBeenCalledTimes(2);
+    } finally {
+      spyOnce.mockRestore();
+    }
+
+    // 2) Sustained temporary outage returns 503 WITHOUT clearing session cookies or revoking DB row
+    const spyOutage = vi
+      .spyOn(prisma.adminSession, 'findUnique')
+      .mockRejectedValue(new Error('Connection terminated unexpectedly'));
+    let outageRes;
+    try {
+      outageRes = await admin.post('/api/v1/auth/refresh').set(CSRF).expect(503);
+    } finally {
+      spyOutage.mockRestore();
+    }
+    expect(outageRes.headers['set-cookie']).toBeUndefined();
+
+    // 3) Once database recovers, the SAME session cookie still refreshes cleanly (200)
+    await admin.post('/api/v1/auth/refresh').set(CSRF).expect(200);
+    await admin.get('/api/v1/auth/me').expect(200);
+  });
+
+  it('prevents concurrent refresh race self-revocation while still blocking delayed token replay', async () => {
+    const admin = await adminClient(app);
+    const prisma = app.get(PrismaService);
+
+    // Send two simultaneous refresh requests carrying the same current cookie jar
+    const [r1, r2] = await Promise.all([
+      admin.post('/api/v1/auth/refresh').set(CSRF),
+      admin.post('/api/v1/auth/refresh').set(CSRF),
+    ]);
+    expect([r1.status, r2.status].sort((a, b) => a - b)).toEqual([200, 401]);
+
+    // The active session must still be intact and usable
+    await admin.get('/api/v1/auth/me').expect(200);
+
+    // Rotate once cleanly while saving the previous refresh cookie before rotation
+    const preRotate = await admin.post('/api/v1/auth/refresh').set(CSRF).expect(200);
+    const staleCookies = (preRotate.headers['set-cookie'] as unknown as string[])
+      .map((c) => c.split(';')[0])
+      .join('; ');
+    await admin.post('/api/v1/auth/refresh').set(CSRF).expect(200);
+
+    // Move lastUsedAt beyond the 2s race window so replaying the old refresh token must revoke
+    const active = await prisma.adminSession.findFirstOrThrow({
+      where: { revokedAt: null },
+      orderBy: { createdAt: 'desc' },
+    });
+    await prisma.adminSession.update({
+      where: { id: active.id },
+      data: { lastUsedAt: new Date(Date.now() - 5_000) },
+    });
+
+    const replay = client(app);
+    await replay
+      .post('/api/v1/auth/refresh')
+      .set(CSRF)
+      .set('Cookie', staleCookies)
+      .expect(401);
+
+    const revoked = await prisma.adminSession.findUniqueOrThrow({
+      where: { id: active.id },
+    });
+    expect(revoked.revokedAt).not.toBeNull();
+    await admin.get('/api/v1/auth/me').expect(401);
+  });
+
+  it('distinguishes pool exhaustion, connection timeout, and auth failure on /api/v1/health', async () => {
+    const api = client(app);
+    const prisma = app.get(PrismaService);
+
+    const poolSpy = vi
+      .spyOn(prisma, 'schemaStatus')
+      .mockRejectedValueOnce(new Error('timeout exceeded when trying to connect'))
+      .mockRejectedValueOnce(new Error('Connection terminated due to connection timeout'))
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError('auth failed', {
+          code: 'P1000',
+          clientVersion: '7.10.1',
+          meta: {
+            driverAdapterError: {
+              cause: { kind: 'AuthenticationFailed', originalCode: '28P01' },
+            },
+          },
+        }),
+      );
+
+    try {
+      const rPool = await api.get('/api/v1/health').expect(503);
+      expect(rPool.body).toMatchObject({
+        database: 'down',
+        reason: 'pool_exhausted',
+        category: 'Connection pool exhausted',
+        message: DB_POOL_EXHAUSTED,
+      });
+
+      const rTimeout = await api.get('/api/v1/health').expect(503);
+      expect(rTimeout.body).toMatchObject({
+        database: 'down',
+        reason: 'connection_timeout',
+        category: 'Connection timeout',
+        message: DB_TIMEOUT,
+      });
+
+      const rAuth = await api.get('/api/v1/health').expect(503);
+      expect(rAuth.body).toMatchObject({
+        database: 'down',
+        reason: 'auth_failed',
+        category: 'Database authentication failed',
+        message: DB_AUTH_FAILED,
+      });
+    } finally {
+      poolSpy.mockRestore();
+    }
   });
 });

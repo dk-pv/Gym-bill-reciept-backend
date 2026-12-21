@@ -15,6 +15,8 @@ import {
 } from '@nestjs/throttler';
 import {
   CoreModule,
+  type DatabaseErrorCategory,
+  databaseProblem,
   DB_NOT_SET_UP,
   DB_UNREACHABLE,
   PrismaService,
@@ -24,10 +26,20 @@ import { AuthModule } from './auth/auth.module.js';
 import { AdminAuthGuard } from './auth/auth.guard.js';
 import { SettingsModule } from './settings/settings.controller.js';
 import { CatalogueModule } from './catalogue/catalogue.controller.js';
+import { PlansModule } from './plans/plans.controller.js';
+import { MembersModule } from './members/members.controller.js';
 import { ReceiptsModule } from './receipts/receipts.controller.js';
 
 /** Requests per client IP per minute, across all routes. */
 export const RATE_LIMIT = 300;
+
+const HEALTH_CATEGORY_LABEL: Record<DatabaseErrorCategory, string> = {
+  schema_not_ready: 'Schema not ready',
+  pool_exhausted: 'Connection pool exhausted',
+  connection_timeout: 'Connection timeout',
+  auth_failed: 'Database authentication failed',
+  database_unavailable: 'Database unavailable',
+};
 
 @ApiTags('health')
 @Controller('health')
@@ -36,7 +48,7 @@ export class HealthController {
 
   /**
    * 200 when the database is reachable and has every migration of this build applied;
-   * 503 when it is unreachable, or not set up (lists the migrations not applied).
+   * 503 when unreachable, pool-exhausted, timed out, auth-failed, or schema-unmigrated.
    */
   @SkipThrottle()
   @Get()
@@ -47,11 +59,16 @@ export class HealthController {
     let schema: Awaited<ReturnType<PrismaService['schemaStatus']>>;
     try {
       schema = await this.prisma.schemaStatus();
-    } catch {
+    } catch (e) {
+      const problem = databaseProblem(e);
+      const reason = problem?.category ?? 'database_unavailable';
       throw new ServiceUnavailableException({
         status: 'error',
-        database: 'down',
-        message: DB_UNREACHABLE,
+        database: problem?.database ?? 'down',
+        ...(reason === 'schema_not_ready' ? { schema: 'not set up' } : {}),
+        reason,
+        category: HEALTH_CATEGORY_LABEL[reason],
+        message: problem?.message ?? DB_UNREACHABLE,
       });
     }
     if (!schema.ready) {
@@ -59,6 +76,8 @@ export class HealthController {
         status: 'error',
         database: 'up',
         schema: 'not set up',
+        reason: 'schema_not_ready',
+        category: HEALTH_CATEGORY_LABEL.schema_not_ready,
         pending: schema.pending,
         message: DB_NOT_SET_UP,
       });
@@ -76,6 +95,8 @@ export class HealthController {
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: RATE_LIMIT }]),
     SettingsModule,
     CatalogueModule,
+    PlansModule,
+    MembersModule,
     ReceiptsModule,
   ],
   controllers: [HealthController],

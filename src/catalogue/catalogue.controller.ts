@@ -63,14 +63,18 @@ export class CatalogueController {
     private readonly authGuard: AdminAuthGuard,
   ) {}
 
-  /** Active items for billing; pass includeInactive=true (admin only) for management. */
+  /** Active items for billing; pass includeInactive=true (admin only) for management.
+   *  Pass productsOnly=true to return only physical products (excludes membership plans
+   *  and unlinked legacy temporary membership rows). */
   @Get()
   async list(
     @Req() req: AuthenticatedRequest,
     @Query('includeInactive') includeInactive?: string,
+    @Query('productsOnly') productsOnly?: string,
     @Query('q') q?: string,
   ) {
     const wantInactive = includeInactive === 'true';
+    const onlyProducts = productsOnly === 'true';
     if (wantInactive) {
       const admin = req.admin ?? (await this.authGuard.resolveAdmin(req));
       if (admin?.role !== 'ADMIN') {
@@ -82,6 +86,27 @@ export class CatalogueController {
       this.prisma.catalogueItem.findMany({
         where: {
           ...(wantInactive ? {} : { active: true }),
+          ...(onlyProducts
+            ? {
+                membershipPlan: { is: null },
+                NOT: {
+                  AND: [
+                    { name: { startsWith: 'TEST - ' } },
+                    {
+                      OR: [
+                        { name: { contains: 'membership', mode: 'insensitive' } },
+                        {
+                          name: {
+                            contains: 'personal training',
+                            mode: 'insensitive',
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }
+            : {}),
           ...(search
             ? {
                 OR: [
@@ -90,6 +115,19 @@ export class CatalogueController {
                 ],
               }
             : {}),
+        },
+        include: {
+          membershipPlan: {
+            select: {
+              id: true,
+              planCode: true,
+              durationValue: true,
+              durationUnit: true,
+              pricingType: true,
+              displayOrder: true,
+              archivedAt: true,
+            },
+          },
         },
         orderBy: { name: 'asc' },
       }),
@@ -124,10 +162,37 @@ export class CatalogueController {
       throw new BadRequestException(`${cleared.join(', ')} cannot be null`);
     }
     try {
-      return await this.prisma.catalogueItem.update({
-        where: { id },
-        data: dto,
-      });
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const updated = await tx.catalogueItem.update({
+            where: { id },
+            data: dto,
+            include: { membershipPlan: { select: { id: true, archivedAt: true } } },
+          });
+          if (updated.membershipPlan) {
+            if (updated.membershipPlan.archivedAt && dto.active === true) {
+              throw new ConflictException(
+                'Restore the archived membership plan instead of activating its catalogue item directly',
+              );
+            }
+            await tx.membershipPlan.update({
+              where: { id: updated.membershipPlan.id },
+              data: {
+                ...(dto.name !== undefined ? { name: updated.name } : {}),
+                ...(dto.description !== undefined
+                  ? { description: updated.description }
+                  : {}),
+                ...(dto.price !== undefined ? { price: updated.price } : {}),
+                ...(dto.active !== undefined && !updated.membershipPlan.archivedAt
+                  ? { active: updated.active }
+                  : {}),
+              },
+            });
+          }
+          return updated;
+        },
+        { maxWait: 10_000, timeout: 15_000 },
+      );
     } catch (e) {
       if (isPrismaError(e, 'P2025'))
         throw new NotFoundException('Catalogue item not found');

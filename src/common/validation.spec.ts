@@ -1,5 +1,10 @@
 import { isValidGstin } from '../settings/settings.controller.js';
 import { MONEY_PATTERN, RATE_PATTERN, stableHash } from './money.js';
+import {
+  isValidInternationalPhone,
+  normalizeInternationalPhone,
+  phoneLookupVariants,
+} from './phone.js';
 
 describe('isValidGstin', () => {
   it('accepts a GSTIN with a correct check character', () => {
@@ -41,5 +46,49 @@ describe('money and rate patterns', () => {
     expect(
       ['100.5', '101', '-5', '18.123'].some((v) => RATE_PATTERN.test(v)),
     ).toBe(false);
+  });
+});
+
+describe('international phone validation and normalization', () => {
+  it('accepts India, UAE, USA, UK and legacy Indian numbers', () => {
+    for (const v of [
+      '+91 9876543210',
+      '+919876543210',
+      '9876543210',
+      '+971 501234567',
+      '+971501234567',
+      '+1 4155551234',
+      '+44 7700900123',
+    ]) {
+      expect(isValidInternationalPhone(v)).toBe(true);
+    }
+  });
+
+  it('rejects duplicate plus prefixes, short numbers, and malformed inputs', () => {
+    for (const v of [
+      '',
+      '+91 +91 9876543210',
+      '+91 12345',
+      '+91 919876543210',
+      '+91 5876543210',
+      '+1234567890123456',
+      'abc',
+    ]) {
+      expect(isValidInternationalPhone(v)).toBe(false);
+    }
+  });
+
+  it('normalizes phone numbers consistently without prepending +91 to international numbers', () => {
+    expect(normalizeInternationalPhone('9876543210')).toBe('+91 9876543210');
+    expect(normalizeInternationalPhone('09876543210')).toBe('+91 9876543210');
+    expect(normalizeInternationalPhone('+919876543210')).toBe('+91 9876543210');
+    expect(normalizeInternationalPhone('+971501234567')).toBe('+971 501234567');
+    expect(normalizeInternationalPhone('+14155551234')).toBe('+1 4155551234');
+    expect(phoneLookupVariants('+91 9876543210')).toEqual(
+      expect.arrayContaining(['+91 9876543210', '+919876543210', '9876543210']),
+    );
+    expect(phoneLookupVariants('+971 501234567')).toEqual(
+      expect.arrayContaining(['+971 501234567', '+971501234567']),
+    );
   });
 });

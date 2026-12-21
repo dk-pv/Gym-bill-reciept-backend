@@ -1,31 +1,32 @@
 import {
-  BadRequestException,
-  ConflictException,
   Injectable,
-  Logger,
   NotFoundException,
   UnprocessableEntityException,
+  ConflictException,
+  BadRequestException,
+  Logger,
 } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client.js';
 import type { GymSettings } from '../generated/prisma/client.js';
+import type { AuthenticatedAdmin } from '../auth/auth.guard.js';
 import {
   DB_SCHEMA,
   isPrismaError,
   PrismaService,
 } from '../database/prisma.service.js';
 import { Decimal, stableHash } from '../common/money.js';
+import { normalizeInternationalPhone } from '../common/phone.js';
 import { calculateReceipt } from './calculator.js';
-import { SheetsSyncService } from '../sheets/sheets.js';
 import { StorageService } from '../storage/storage.service.js';
 import {
   financialYear,
   formatReceiptNumber,
+  istDate,
   istDayStart,
 } from './numbering.js';
 import {
   CARD_LAST_FOUR_PATTERN,
   CreateReceiptDto,
-  DraftReceiptPdfDto,
   ListReceiptsQuery,
   QuoteReceiptDto,
   ReceiptLineDto,
@@ -39,7 +40,6 @@ const DETAIL = {
     items: { orderBy: { lineNo: 'asc' } },
     reissuedFrom: { select: { id: true, receiptNumber: true } },
     reissuedAs: { select: { id: true, receiptNumber: true } },
-    sheetSync: { select: { status: true, lastError: true, syncedAt: true } },
   },
   omit: { idempotencyKey: true, requestHash: true },
 } satisfies Prisma.ReceiptDefaultArgs;
@@ -119,27 +119,12 @@ const COUNTERS = Prisma.raw(`"${DB_SCHEMA}"."receipt_counters"`);
  */
 const TEMPORARY_ITEM_PREFIX = 'TEST - ';
 
-/** Queues a receipt for the Google Sheets history again (after a void). */
-const requeueSheet = (receiptId: string) => ({
-  where: { receiptId },
-  create: { receiptId },
-  update: {
-    status: 'PENDING' as const,
-    revision: { increment: 1 },
-    attempts: 0,
-    nextAttemptAt: new Date(),
-    lastError: null,
-    syncedAt: null,
-  },
-});
-
 @Injectable()
 export class ReceiptsService {
   private readonly log = new Logger('Receipts');
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly sheets: SheetsSyncService,
     private readonly storage: StorageService,
   ) {}
 
@@ -152,7 +137,9 @@ export class ReceiptsService {
    * new quote, so a receipt never silently differs from what was confirmed.
    */
   async quote(dto: QuoteReceiptDto) {
-    return (await this.buildQuote(this.prisma, dto)).quote;
+    return this.prisma.withRetry(
+      async () => (await this.buildQuote(this.prisma, dto)).quote,
+    );
   }
 
   private async buildQuote(db: Db, dto: QuoteReceiptDto) {
@@ -168,7 +155,7 @@ export class ReceiptsService {
         catalogueItemId: lines[i].item.id,
         name: lines[i].item.name,
         sacCode: lines[i].item.sacCode,
-        unitPrice: lines[i].item.price,
+        unitPrice: lines[i].unitPrice,
         quantity: lines[i].quantity,
         ...l,
       })),
@@ -187,75 +174,6 @@ export class ReceiptsService {
   }
 
   /**
-   * Builds a non-persisted receipt object from current form values so the client can download
-   * or share an 80 mm PDF before saving, without consuming an official receipt number.
-   */
-  async draftPdfData(dto: DraftReceiptPdfDto): Promise<{
-    receipt: ReceiptDetail;
-    images: { logo?: Buffer; headerImage?: Buffer; receiptAsset?: Buffer };
-  }> {
-    const { settings, lines, calc } = await this.buildQuote(this.prisma, dto);
-    const payment = this.payment(dto, calc.total);
-    const reissuedFrom = dto.reissuedFromId
-      ? await this.prisma.receipt.findUnique({
-          where: { id: dto.reissuedFromId },
-          select: { id: true, receiptNumber: true },
-        })
-      : null;
-    if (dto.reissuedFromId && !reissuedFrom) {
-      throw new NotFoundException('Original receipt not found');
-    }
-    const issuer = toIssuer(settings);
-    const issuedAt = new Date();
-    const receipt = {
-      id: 'draft',
-      receiptNumber: 'DRAFT',
-      financialYear: '',
-      status: 'ISSUED',
-      issuedAt,
-      memberName: dto.memberName?.trim() || '-',
-      memberCode: dto.memberCode?.trim() || null,
-      memberPhone: dto.memberPhone ?? null,
-      membershipType: dto.membershipType?.trim() || null,
-      membershipStart: null,
-      membershipEnd: dto.membershipEnd ? new Date(dto.membershipEnd) : null,
-      subtotal: calc.subtotal,
-      discount: calc.discount,
-      taxableAmount: calc.taxableAmount,
-      cgstAmount: calc.cgstAmount,
-      sgstAmount: calc.sgstAmount,
-      total: calc.total,
-      paymentMethod: dto.paymentMethod,
-      ...payment,
-      gstApplied: settings.gstEnabled,
-      pricesIncludeGst: settings.pricesIncludeGst,
-      issuer: issuer as unknown as Prisma.JsonValue,
-      notes: dto.notes?.trim() || null,
-      voidedAt: null,
-      voidReason: null,
-      reissuedFromId: reissuedFrom?.id ?? null,
-      reissuedFrom,
-      reissuedAs: null,
-      sheetSync: null,
-      items: lines.map(({ item, quantity }, i) => ({
-        id: `draft-${i}`,
-        receiptId: 'draft',
-        lineNo: i + 1,
-        catalogueItemId: item.id,
-        name: item.name,
-        sacCode: item.sacCode,
-        unitPrice: item.price,
-        quantity,
-        ...calc.lines[i],
-      })),
-    } satisfies ReceiptDetail;
-    return {
-      receipt,
-      images: await this.receiptImages(receipt),
-    };
-  }
-
-  /**
    * Issues a receipt exactly once per idempotency key. With `reissue`, the original is
    * voided and the new receipt linked to it in the same transaction.
    */
@@ -264,6 +182,7 @@ export class ReceiptsService {
     idempotencyKey: string,
     client: string,
     reissue?: { originalId: string; reason: string },
+    admin?: AuthenticatedAdmin,
   ): Promise<ReceiptDetail> {
     const requestHash = stableHash({ operation: reissue ?? 'create', dto });
     const previous = await this.findReplay(idempotencyKey, requestHash);
@@ -295,6 +214,40 @@ export class ReceiptsService {
           }
           const payment = this.payment(dto, calc.total);
 
+          let linkedMember: { id: string; status: string; name: string } | null =
+            null;
+          if (dto.memberId) {
+            linkedMember = await tx.member.findUnique({
+              where: { id: dto.memberId },
+              select: { id: true, status: true, name: true },
+            });
+            if (!linkedMember) {
+              throw new BadRequestException('Selected member was not found');
+            }
+            if (linkedMember.status === 'ARCHIVED') {
+              throw new BadRequestException(
+                'Archived members cannot receive receipts until restored',
+              );
+            }
+          }
+          let linkedPlan: {
+            id: string;
+            name: string;
+            planCode: string;
+            archivedAt: Date | null;
+          } | null = null;
+          if (dto.membershipPlanId) {
+            linkedPlan = await tx.membershipPlan.findUnique({
+              where: { id: dto.membershipPlanId },
+              select: { id: true, name: true, planCode: true, archivedAt: true },
+            });
+            if (!linkedPlan || linkedPlan.archivedAt) {
+              throw new BadRequestException(
+                'Selected membership plan is not available',
+              );
+            }
+          }
+
           if (reissue) await this.voidForReissue(tx, reissue);
 
           // Taken last, so the counter row stays locked for as short a time as possible.
@@ -309,7 +262,7 @@ export class ReceiptsService {
             ON CONFLICT (prefix, financial_year) DO UPDATE SET last_number = c.last_number + 1
             RETURNING last_number`;
 
-          return tx.receipt.create({
+          const created = await tx.receipt.create({
             data: {
               receiptNumber: formatReceiptNumber(
                 settings.receiptPrefix,
@@ -318,9 +271,15 @@ export class ReceiptsService {
               ),
               financialYear: fy,
               issuedAt,
-              memberName: dto.memberName,
+              memberId: linkedMember?.id ?? null,
+              membershipPlanId: linkedPlan?.id ?? null,
+              paperWidthMm: settings.paperWidthMm ?? 100,
+              memberName:
+                dto.memberName?.trim() || linkedMember?.name || 'Walk-in',
               memberCode: dto.memberCode,
-              memberPhone: dto.memberPhone,
+              memberPhone: dto.memberPhone
+                ? normalizeInternationalPhone(dto.memberPhone)
+                : dto.memberPhone,
               membershipType: dto.membershipType,
               membershipStart: dto.membershipStart
                 ? new Date(dto.membershipStart)
@@ -343,14 +302,15 @@ export class ReceiptsService {
               idempotencyKey,
               requestHash,
               reissuedFromId: reissue?.originalId,
-              sheetSync: { create: {} },
+              createdByAdminId: admin?.id ?? null,
+              createdByUsername: admin?.username ?? null,
               items: {
-                create: lines.map(({ item, quantity }, i) => ({
+                create: lines.map(({ item, quantity, unitPrice }, i) => ({
                   lineNo: i + 1,
                   catalogueItemId: item.id,
                   name: item.name,
                   sacCode: item.sacCode,
-                  unitPrice: item.price,
+                  unitPrice,
                   quantity,
                   ...calc.lines[i],
                 })),
@@ -358,6 +318,60 @@ export class ReceiptsService {
             },
             ...DETAIL,
           });
+
+          if (linkedMember) {
+            const hasMembership = Boolean(
+              linkedPlan || created.membershipStart || created.membershipEnd,
+            );
+            if (hasMembership) {
+              await tx.membershipHistory.create({
+                data: {
+                  memberId: linkedMember.id,
+                  membershipPlanId: linkedPlan?.id ?? null,
+                  planName:
+                    dto.membershipType?.trim() ||
+                    linkedPlan?.name ||
+                    lines[0]?.item.name ||
+                    'Membership',
+                  planCode: linkedPlan?.planCode ?? null,
+                  priceCharged: calc.total,
+                  eventType: reissue ? 'RECEIPT_REISSUED' : 'RECEIPT',
+                  startDate: created.membershipStart,
+                  expiryDate: created.membershipEnd,
+                  receiptId: created.id,
+                  notes: dto.notes?.trim() || `Receipt ${created.receiptNumber}`,
+                },
+              });
+            }
+            if (!reissue && hasMembership) {
+              await tx.member.update({
+                where: { id: linkedMember.id },
+                data: {
+                  ...(linkedPlan
+                    ? {
+                        membershipPlanId: linkedPlan.id,
+                        membershipPlanName: linkedPlan.name,
+                      }
+                    : {}),
+                  ...(created.membershipStart
+                    ? { membershipStartDate: created.membershipStart }
+                    : {}),
+                  ...(created.membershipEnd
+                    ? {
+                        membershipExpiryDate: created.membershipEnd,
+                        status:
+                          created.membershipEnd.toISOString().slice(0, 10) <
+                          istDate(issuedAt)
+                            ? 'EXPIRED'
+                            : 'ACTIVE',
+                      }
+                    : {}),
+                },
+              });
+            }
+          }
+
+          return created;
         },
         { maxWait: 10_000, timeout: 20_000 },
       );
@@ -366,7 +380,6 @@ export class ReceiptsService {
           ? `Receipt ${receipt.receiptNumber} reissued for ${reissue.originalId} (client ${client})`
           : `Receipt ${receipt.receiptNumber} issued (client ${client})`,
       );
-      this.sheets.kick();
       return receipt;
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
@@ -395,7 +408,6 @@ export class ReceiptsService {
             voidReason: reason,
           },
         });
-        if (count) await tx.sheetSync.upsert(requeueSheet(id));
         return count;
       },
       { maxWait: 10_000, timeout: 20_000 },
@@ -405,20 +417,18 @@ export class ReceiptsService {
       throw new ConflictException('Receipt is already void');
     }
     this.log.log(`Receipt ${id} voided (client ${client})`);
-    this.sheets.kick();
     return this.get(id);
   }
 
   async get(id: string) {
-    const receipt = await this.prisma.receipt.findUnique({
-      where: { id },
-      ...DETAIL,
-    });
+    const receipt = await this.prisma.withRetry(() =>
+      this.prisma.receipt.findUnique({
+        where: { id },
+        ...DETAIL,
+      }),
+    );
     if (!receipt) throw new NotFoundException('Receipt not found');
-    return {
-      ...receipt,
-      sheetStatus: this.sheets.receiptState(receipt.sheetSync?.status),
-    };
+    return receipt;
   }
 
   /** The logo the receipt was issued with, for its PDF. */
@@ -430,7 +440,9 @@ export class ReceiptsService {
     }
     const sha256 = issuer.logoSha256;
     if (!sha256) return undefined;
-    const logo = await this.prisma.logo.findUnique({ where: { sha256 } });
+    const logo = await this.prisma.withRetry(() =>
+      this.prisma.logo.findUnique({ where: { sha256 } }),
+    );
     return logo ? Buffer.from(logo.data) : undefined;
   }
 
@@ -440,20 +452,21 @@ export class ReceiptsService {
     receiptAsset?: Buffer;
   }> {
     const issuer = receipt.issuer as unknown as Issuer;
-    const [logo, headerImage, receiptAsset] = await Promise.all([
-      this.logo(receipt),
-      issuer.headerImageAssetId
-        ? this.loadAssetPdfBuffer(issuer.headerImageAssetId)
-        : Promise.resolve(undefined),
-      issuer.receiptAssetId
-        ? this.loadAssetPdfBuffer(issuer.receiptAssetId)
-        : Promise.resolve(undefined),
-    ]);
+    // Sequential within one receipt download so one PDF never grabs multiple pool connections at once.
+    const logo = await this.logo(receipt);
+    const headerImage = issuer.headerImageAssetId
+      ? await this.loadAssetPdfBuffer(issuer.headerImageAssetId)
+      : undefined;
+    const receiptAsset = issuer.receiptAssetId
+      ? await this.loadAssetPdfBuffer(issuer.receiptAssetId)
+      : undefined;
     return { logo, headerImage, receiptAsset };
   }
 
   private async loadAssetPdfBuffer(id: string): Promise<Buffer | undefined> {
-    const asset = await this.prisma.mediaAsset.findUnique({ where: { id } });
+    const asset = await this.prisma.withRetry(() =>
+      this.prisma.mediaAsset.findUnique({ where: { id } }),
+    );
     if (!asset) return undefined;
     const raw =
       asset.storageProvider === 's3'
@@ -469,9 +482,7 @@ export class ReceiptsService {
     const q = query.q?.trim();
     const where: Prisma.ReceiptWhereInput = {
       status: query.status,
-      ...(query.sheetStatus
-        ? { sheetSync: { is: { status: query.sheetStatus } } }
-        : {}),
+      paymentMethod: query.paymentMethod,
       issuedAt: {
         gte: query.from ? istDayStart(query.from) : undefined,
         lt: query.to
@@ -513,23 +524,100 @@ export class ReceiptsService {
                 discount: true,
                 total: true,
                 paymentMethod: true,
+                createdByAdminId: true,
+                createdByUsername: true,
                 reissuedFrom: { select: { id: true, receiptNumber: true } },
                 reissuedAs: { select: { id: true, receiptNumber: true } },
-                sheetSync: { select: { status: true } },
               },
             });
       return { total, data };
     });
     return {
-      data: data.map(({ sheetSync, ...r }) => ({
-        ...r,
-        sheetStatus: this.sheets.receiptState(sheetSync?.status),
-      })),
+      data,
       total,
       page: query.page,
       pageSize: query.pageSize,
       totalPages: Math.max(1, Math.ceil(total / query.pageSize)),
     };
+  }
+
+  async dashboard() {
+    const now = new Date();
+    const today = istDate(now);
+    const todayStart = istDayStart(today);
+    const tomorrowStart = new Date(todayStart.getTime() + 86_400_000);
+    const monthStart = istDayStart(`${today.slice(0, 7)}-01`);
+    const todayDate = new Date(`${today}T00:00:00.000Z`);
+    const soonDate = new Date(todayDate.getTime() + 7 * 86_400_000);
+
+    return this.prisma.withRetry(async () => {
+      const todayAgg = await this.prisma.receipt.aggregate({
+        where: {
+          status: 'ISSUED',
+          issuedAt: { gte: todayStart, lt: tomorrowStart },
+        },
+        _count: true,
+        _sum: { total: true },
+      });
+      const monthAgg = await this.prisma.receipt.aggregate({
+        where: {
+          status: 'ISSUED',
+          issuedAt: { gte: monthStart, lt: tomorrowStart },
+        },
+        _count: true,
+        _sum: { total: true },
+      });
+      const totalMembers = await this.prisma.member.count({
+        where: { status: { not: 'ARCHIVED' } },
+      });
+      const activeMembers = await this.prisma.member.count({
+        where: { status: 'ACTIVE' },
+      });
+      const expiringSoon = await this.prisma.member.count({
+        where: {
+          status: 'ACTIVE',
+          membershipExpiryDate: { gte: todayDate, lte: soonDate },
+        },
+      });
+      const recentReceipts = await this.prisma.receipt.findMany({
+        orderBy: { issuedAt: 'desc' },
+        take: 5,
+        select: {
+          id: true,
+          receiptNumber: true,
+          status: true,
+          issuedAt: true,
+          memberName: true,
+          memberCode: true,
+          memberPhone: true,
+          membershipType: true,
+          subtotal: true,
+          discount: true,
+          total: true,
+          paymentMethod: true,
+          createdByAdminId: true,
+          createdByUsername: true,
+          reissuedFrom: { select: { id: true, receiptNumber: true } },
+          reissuedAs: { select: { id: true, receiptNumber: true } },
+        },
+      });
+      return {
+        today: {
+          receiptCount: todayAgg._count,
+          totalAmount: (todayAgg._sum.total ?? new Decimal(0)).toString(),
+        },
+        month: {
+          receiptCount: monthAgg._count,
+          totalAmount: (monthAgg._sum.total ?? new Decimal(0)).toString(),
+        },
+        members: {
+          total: totalMembers,
+          active: activeMembers,
+          expiringSoon,
+        },
+        recentReceipts,
+      };
+    });
   }
 
   private async findReplay(idempotencyKey: string, requestHash: string) {
@@ -587,16 +675,56 @@ export class ReceiptsService {
     }
     const found = await db.catalogueItem.findMany({
       where: { id: { in: ids } },
+      include: {
+        membershipPlan: {
+          select: { id: true, pricingType: true, archivedAt: true },
+        },
+      },
     });
     const byId = new Map(found.map((item) => [item.id, item]));
     return lines.map((line) => {
       const item = byId.get(line.catalogueItemId);
-      if (!item?.active) {
+      if (!item?.active || item.membershipPlan?.archivedAt) {
         throw new BadRequestException(
           `Catalogue item ${line.catalogueItemId} is not available`,
         );
       }
-      return { item, quantity: line.quantity };
+      const isVariable = item.membershipPlan?.pricingType === 'VARIABLE';
+      const isPersonalTraining = item.name
+        .toLowerCase()
+        .includes('personal training');
+      if ((isVariable || isPersonalTraining) && line.quantity !== 1) {
+        throw new BadRequestException(
+          isPersonalTraining
+            ? 'Personal Training quantity must be 1.'
+            : `Quantity for "${item.name}" must be 1.`,
+        );
+      }
+      let unitPrice: Decimal;
+      if (isVariable) {
+        unitPrice =
+          line.unitPrice !== undefined
+            ? new Decimal(line.unitPrice)
+            : new Decimal(item.price);
+        if (unitPrice.lte(0)) {
+          throw new BadRequestException(
+            item.name.toLowerCase().includes('personal training')
+              ? 'Enter the Personal Training fee.'
+              : `Enter the ${item.name} fee.`,
+          );
+        }
+      } else {
+        if (
+          line.unitPrice !== undefined &&
+          !new Decimal(line.unitPrice).eq(item.price)
+        ) {
+          throw new BadRequestException(
+            `Price for "${item.name}" is fixed by the catalogue`,
+          );
+        }
+        unitPrice = new Decimal(item.price);
+      }
+      return { item, quantity: line.quantity, unitPrice };
     });
   }
 
@@ -607,8 +735,8 @@ export class ReceiptsService {
   ) {
     try {
       return calculateReceipt(
-        lines.map(({ item, quantity }) => ({
-          unitPrice: item.price,
+        lines.map(({ item, quantity, unitPrice }) => ({
+          unitPrice,
           quantity,
           gstRate: item.gstRate,
         })),
@@ -722,7 +850,7 @@ export class ReceiptsService {
     if (!original) throw new NotFoundException('Receipt to reissue not found');
     // Already void (voided earlier, or by a concurrent reissue) is fine: the unique
     // reissued_from_id then decides whether a replacement already exists.
-    const { count } = await tx.receipt.updateMany({
+    const { count: _voided } = await tx.receipt.updateMany({
       where: { id: originalId, status: 'ISSUED' },
       data: {
         status: 'VOID',
@@ -730,6 +858,5 @@ export class ReceiptsService {
         voidReason: `Reissued: ${reason}`.slice(0, 300),
       },
     });
-    if (count) await tx.sheetSync.upsert(requeueSheet(originalId));
   }
 }

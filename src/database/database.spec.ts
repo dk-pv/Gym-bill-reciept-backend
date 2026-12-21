@@ -1,14 +1,17 @@
 import { Prisma } from '../generated/prisma/client.js';
+import { AppConfig } from '../config.js';
 import {
   connectionErrorTag,
   databaseProblem,
+  DB_AUTH_FAILED,
   DB_NOT_SET_UP,
+  DB_POOL_EXHAUSTED,
+  DB_TIMEOUT,
   DB_UNREACHABLE,
   isTransientDatabaseError,
   POOL_CONFIG,
   PrismaService,
 } from './prisma.service.js';
-import { AppConfig } from '../config.js';
 
 function prismaKnown(code: string, meta?: Record<string, unknown>) {
   return new Prisma.PrismaClientKnownRequestError('test error', {
@@ -18,96 +21,171 @@ function prismaKnown(code: string, meta?: Record<string, unknown>) {
   });
 }
 
-describe('databaseProblem & pool diagnostics', () => {
-  it('maps missing table/column errors to DB_NOT_SET_UP', () => {
-    const problem = databaseProblem(
-      prismaKnown('P2021', {
-        driverAdapterError: { cause: { table: 'gym_billing.sheet_sync' } },
-      }),
-    );
-    expect(problem).toEqual({
+describe('databaseProblem, pool configuration & transient recovery', () => {
+  it('maps missing table/column errors (P2021, P2022, and P2010 raw queries) to schema_not_ready', () => {
+    expect(
+      databaseProblem(
+        prismaKnown('P2021', {
+          driverAdapterError: { cause: { table: 'gym_billing.sheet_sync' } },
+        }),
+      ),
+    ).toMatchObject({
+      category: 'schema_not_ready',
+      database: 'up',
       message: DB_NOT_SET_UP,
       log: 'database not set up: table gym_billing.sheet_sync is missing (P2021). Apply the migrations.',
+      transient: false,
+    });
+
+    expect(
+      databaseProblem(
+        prismaKnown('P2010', {
+          driverAdapterError: {
+            cause: { kind: 'TableDoesNotExist', table: 'gym_billing.members' },
+          },
+        }),
+      ),
+    ).toMatchObject({
+      category: 'schema_not_ready',
+      database: 'up',
+      message: DB_NOT_SET_UP,
+      log: 'database not set up: table gym_billing.members is missing (P2010). Apply the migrations.',
+      transient: false,
     });
   });
 
-  it('maps Prisma pool and transaction timeout codes (P2024, P2028) to DB_UNREACHABLE', () => {
-    expect(databaseProblem(prismaKnown('P2024'))).toEqual({
-      message: DB_UNREACHABLE,
-      log: 'database unreachable (P2024)',
+  it('classifies Prisma 7 DriverAdapterError shapes across ECONNRESET, pool exhaustion, timeouts, and auth errors', () => {
+    // ECONNRESET wrapped by @prisma/adapter-pg as ConnectionClosed
+    const econnresetRaw = prismaKnown('P2010', {
+      driverAdapterError: { cause: { kind: 'ConnectionClosed' } },
     });
-    expect(databaseProblem(prismaKnown('P2028'))).toEqual({
+    expect(connectionErrorTag(econnresetRaw)).toBe('ECONNRESET');
+    expect(isTransientDatabaseError(econnresetRaw)).toBe(true);
+    expect(databaseProblem(econnresetRaw)).toMatchObject({
+      category: 'database_unavailable',
+      database: 'down',
       message: DB_UNREACHABLE,
-      log: 'database unreachable (P2028)',
+      transient: true,
     });
-  });
 
-  it('distinguishes handshake timeout, pool wait timeout, and cause codes safely', () => {
+    // Pool acquisition wait timeout and 53300 TooManyConnections
+    expect(
+      databaseProblem(new Error('timeout exceeded when trying to connect')),
+    ).toMatchObject({
+      category: 'pool_exhausted',
+      database: 'down',
+      message: DB_POOL_EXHAUSTED,
+      log: 'database unreachable (pool wait timeout)',
+      transient: true,
+    });
+    expect(
+      databaseProblem(
+        prismaKnown('P2037', {
+          driverAdapterError: {
+            cause: { kind: 'TooManyConnections', originalCode: '53300' },
+          },
+        }),
+      ),
+    ).toMatchObject({
+      category: 'pool_exhausted',
+      database: 'down',
+      message: DB_POOL_EXHAUSTED,
+      transient: true,
+    });
+
+    // Connect timeout & statement timeout
     expect(
       databaseProblem(
         new Error('Connection terminated due to connection timeout', {
           cause: new Error('timeout expired'),
         }),
       ),
-    ).toEqual({
-      message: DB_UNREACHABLE,
+    ).toMatchObject({
+      category: 'connection_timeout',
+      database: 'down',
+      message: DB_TIMEOUT,
       log: 'database unreachable (connect timeout: timeout expired)',
+      transient: true,
     });
-    expect(
-      databaseProblem(new Error('timeout exceeded when trying to connect')),
-    ).toEqual({
-      message: DB_UNREACHABLE,
-      log: 'database unreachable (pool wait timeout)',
-    });
-    expect(
-      databaseProblem(new Error('Connection terminated unexpectedly')),
-    ).toEqual({
-      message: DB_UNREACHABLE,
-      log: 'database unreachable (connection terminated)',
-    });
-    const inner = Object.assign(new Error('connect ETIMEDOUT'), {
-      code: 'ETIMEDOUT',
-    });
-    expect(databaseProblem(new AggregateError([inner], 'connect failed'))).toEqual(
-      {
-        message: DB_UNREACHABLE,
-        log: 'database unreachable (ETIMEDOUT)',
-      },
-    );
     expect(connectionErrorTag(new Error('Query read timeout'))).toBe(
       'query read timeout',
     );
-  });
-
-  it('identifies transient connection failures without flagging permanent or constraint errors', () => {
     expect(
-      isTransientDatabaseError(
-        new Error('Connection terminated due to connection timeout'),
-      ),
-    ).toBe(true);
-    expect(
-      isTransientDatabaseError(new Error('Connection terminated unexpectedly')),
-    ).toBe(true);
-    expect(
-      isTransientDatabaseError(
-        Object.assign(new Error('connect ECONNREFUSED'), {
-          code: 'ECONNREFUSED',
+      databaseProblem(
+        prismaKnown('P2039', {
+          driverAdapterError: {
+            cause: { kind: 'postgres', originalCode: '57014' },
+          },
         }),
       ),
-    ).toBe(false);
+    ).toMatchObject({
+      category: 'connection_timeout',
+      message: DB_TIMEOUT,
+      transient: true,
+    });
+
+    // Connection terminated unexpectedly & PostgreSQL 57P01
+    const terminated = new Error('Connection terminated unexpectedly');
+    expect(isTransientDatabaseError(terminated)).toBe(true);
+    expect(databaseProblem(terminated)).toMatchObject({
+      category: 'database_unavailable',
+      message: DB_UNREACHABLE,
+      log: 'database unreachable (connection terminated)',
+      transient: true,
+    });
+    const pgShutdown = prismaKnown('P2039', {
+      driverAdapterError: { cause: { kind: 'postgres', originalCode: '57P01' } },
+    });
+    expect(isTransientDatabaseError(pgShutdown)).toBe(true);
+
+    // Auth / credentials failures must NOT retry as transient
+    const authFail = prismaKnown('P1000', {
+      driverAdapterError: {
+        cause: { kind: 'AuthenticationFailed', originalCode: '28P01' },
+      },
+    });
+    expect(isTransientDatabaseError(authFail)).toBe(false);
+    expect(databaseProblem(authFail)).toMatchObject({
+      category: 'auth_failed',
+      database: 'down',
+      message: DB_AUTH_FAILED,
+      transient: false,
+    });
+
+    // Network AggregateError
+    const inner = Object.assign(new Error('connect ETIMEDOUT'), {
+      code: 'ETIMEDOUT',
+    });
+    expect(databaseProblem(new AggregateError([inner], 'connect failed'))).toMatchObject({
+      category: 'connection_timeout',
+      message: DB_TIMEOUT,
+      log: 'database unreachable (ETIMEDOUT)',
+      transient: true,
+    });
+
+    // Non-transient constraint errors stay untouched
     expect(isTransientDatabaseError(prismaKnown('P2002'))).toBe(false);
-    expect(isTransientDatabaseError(prismaKnown('P2021'))).toBe(false);
+    expect(databaseProblem(prismaKnown('P2002'))).toBeUndefined();
+    expect(
+      isTransientDatabaseError(
+        Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+      ),
+    ).toBe(false);
   });
 
-  it('configures bounded shared pool defaults for Neon and Render', () => {
+  it('configures short-idle bounded pool suitable for Neon -pooler without holding stale sockets', () => {
     expect(POOL_CONFIG.max).toBeLessThanOrEqual(10);
-    expect(POOL_CONFIG.idleTimeoutMillis).toBeGreaterThan(60_000);
+    expect(POOL_CONFIG.idleTimeoutMillis).toBeGreaterThanOrEqual(5_000);
+    expect(POOL_CONFIG.idleTimeoutMillis).toBeLessThanOrEqual(20_000);
+    expect(POOL_CONFIG.connectionTimeoutMillis).toBeGreaterThanOrEqual(10_000);
+    expect(POOL_CONFIG.allowExitOnIdle).toBe(false);
     expect(POOL_CONFIG.keepAlive).toBe(true);
+    expect(POOL_CONFIG.maxLifetimeSeconds).toBeGreaterThan(0);
     expect(POOL_CONFIG.query_timeout).toBeGreaterThan(0);
     expect(POOL_CONFIG.statement_timeout).toBeGreaterThan(0);
   });
 
-  it('retries a transient read failure once and shuts down cleanly', async () => {
+  it('recovers reads from ECONNRESET, connection terminated, and pool wait timeout, then shuts down pool cleanly', async () => {
     const origUrl = process.env.DATABASE_URL;
     const origCors = process.env.CORS_ORIGINS;
     const origJwt = process.env.JWT_ACCESS_SECRET;
@@ -115,24 +193,67 @@ describe('databaseProblem & pool diagnostics', () => {
     process.env.CORS_ORIGINS = 'http://localhost:3000';
     process.env.JWT_ACCESS_SECRET = 'test-secret-0123456789abcdef';
     const prisma = new PrismaService(new AppConfig());
-    try {
-      let calls = 0;
-      const result = await prisma.withRetry(async () => {
-        calls++;
-        if (calls === 1) {
-          throw new Error('Connection terminated due to connection timeout');
-        }
-        return 'ok';
-      }, 1, 1);
-      expect(result).toBe('ok');
-      expect(calls).toBe(2);
+    const pool = (prisma as unknown as { pool: { ended: boolean } }).pool;
 
+    try {
+      expect(prisma.poolStats()).toEqual({
+        totalCount: 0,
+        idleCount: 0,
+        waitingCount: 0,
+      });
+
+      // ECONNRESET -> Connection terminated unexpectedly -> success on attempt 3
+      let calls = 0;
+      const recovered = await prisma.withRetry(
+        async () => {
+          calls++;
+          if (calls === 1) {
+            throw prismaKnown('P2010', {
+              driverAdapterError: { cause: { kind: 'ConnectionClosed' } },
+            });
+          }
+          if (calls === 2) {
+            throw new Error('Connection terminated unexpectedly');
+          }
+          return 'ok';
+        },
+        2,
+        1,
+      );
+      expect(recovered).toBe('ok');
+      expect(calls).toBe(3);
+
+      // Pool acquisition timeout recovers on retry
+      let poolCalls = 0;
+      const poolOk = await prisma.withRetry(
+        async () => {
+          poolCalls++;
+          if (poolCalls === 1) {
+            throw new Error('timeout exceeded when trying to connect');
+          }
+          return 'pool-ok';
+        },
+        2,
+        1,
+      );
+      expect(poolOk).toBe('pool-ok');
+      expect(poolCalls).toBe(2);
+
+      // Non-transient credential/constraint failure fails immediately on first call
       let nonTransientCalls = 0;
       await expect(
-        prisma.withRetry(async () => {
-          nonTransientCalls++;
-          throw prismaKnown('P2002');
-        }, 1, 1),
+        prisma.withRetry(
+          async () => {
+            nonTransientCalls++;
+            throw prismaKnown('P1000', {
+              driverAdapterError: {
+                cause: { kind: 'AuthenticationFailed', originalCode: '28P01' },
+              },
+            });
+          },
+          2,
+          1,
+        ),
       ).rejects.toThrow();
       expect(nonTransientCalls).toBe(1);
     } finally {
@@ -140,6 +261,7 @@ describe('databaseProblem & pool diagnostics', () => {
       process.env.CORS_ORIGINS = origCors;
       process.env.JWT_ACCESS_SECRET = origJwt;
       await prisma.onModuleDestroy();
+      expect(pool.ended).toBe(true);
     }
   });
 });

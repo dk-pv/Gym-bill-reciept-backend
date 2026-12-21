@@ -20,27 +20,36 @@ import {
 } from '@nestjs/common';
 import { ApiBody, ApiConsumes, ApiProduces, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
+import { Type } from 'class-transformer';
 import {
   IsBoolean,
   IsEmail,
   IsEnum,
+  IsIn,
+  IsInt,
   IsOptional,
   IsString,
   Length,
   Matches,
+  Max,
   MaxLength,
+  Min,
   ValidateBy,
 } from 'class-validator';
+import {
+  DISPLAY_PHONE_PATTERN,
+  PHONE_PATTERN,
+} from '../common/phone.js';
 import { Roles } from '../auth/auth.guard.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
-import { AssetKind } from '../generated/prisma/enums.js';
+import { AssetKind, MemberIdYearMode } from '../generated/prisma/enums.js';
+import { formatMemberId, memberIdScopeKey } from '../members/member-id.js';
 import { assertDrawableImage } from '../receipts/receipt-pdf.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
 import { StorageService } from '../storage/storage.service.js';
 
-export const PHONE_PATTERN = /^\+?[0-9]{10,13}$/;
-/** The business phone as printed, e.g. "(+91) 96457 84580". */
-const DISPLAY_PHONE = /^(?=(?:\D*\d){10,13}\D*$)[0-9+() -]{10,20}$/;
+export { PHONE_PATTERN };
+const DISPLAY_PHONE = DISPLAY_PHONE_PATTERN;
 const GSTIN_PATTERN = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 const GSTIN_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
@@ -73,7 +82,7 @@ class GymSettingsDto {
   @IsOptional() @Matches(/^[A-Za-z0-9 -]{3,12}$/) pinCode?: string;
   @IsOptional()
   @Matches(DISPLAY_PHONE, {
-    message: 'phone must be 10-13 digits, optionally with + ( ) spaces or -',
+    message: 'phone must be 10-15 digits, optionally with + ( ) spaces or -',
   })
   phone?: string;
   @IsOptional() @IsEmail() @MaxLength(160) @ReceiptText() email?: string;
@@ -95,6 +104,49 @@ class GymSettingsDto {
   @IsOptional() @IsString() @Length(1, 120) @ReceiptText() gstLegalName?: string;
   /** Whether catalogue prices already include GST (only used when gstEnabled). */
   @IsBoolean() pricesIncludeGst: boolean;
+  @IsOptional() @Type(() => Number) @IsIn([80, 100, 120]) paperWidthMm?: number;
+  @IsOptional()
+  @Matches(/^[A-Za-z0-9]{1,12}$/, {
+    message: 'memberIdPrefix must be 1-12 letters or digits',
+  })
+  memberIdPrefix?: string;
+  @IsOptional()
+  @IsIn(['', '-', '/', '_'])
+  memberIdSeparator?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(3) @Max(8)
+  memberIdDigits?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(999999)
+  memberIdStartNumber?: number;
+  @IsOptional() @IsEnum(MemberIdYearMode)
+  memberIdYearMode?: MemberIdYearMode;
+}
+
+class PaperSettingsDto {
+  @Type(() => Number) @IsIn([80, 100, 120]) paperWidthMm: number;
+}
+
+class MemberIdConfigDto {
+  @Matches(/^[A-Za-z0-9]{1,12}$/, {
+    message: 'memberIdPrefix must be 1-12 letters or digits',
+  })
+  memberIdPrefix: string;
+  @IsIn(['', '-', '/', '_'])
+  memberIdSeparator: string;
+  @Type(() => Number) @IsInt() @Min(3) @Max(8)
+  memberIdDigits: number;
+  @Type(() => Number) @IsInt() @Min(1) @Max(999999)
+  memberIdStartNumber: number;
+  @IsEnum(MemberIdYearMode)
+  memberIdYearMode: MemberIdYearMode;
+}
+
+class MemberIdPreviewQuery {
+  @IsOptional() @Matches(/^[A-Za-z0-9]{1,12}$/) prefix?: string;
+  @IsOptional() @IsIn(['', '-', '/', '_']) separator?: string;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(3) @Max(8) digits?: number;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(999999)
+  startNumber?: number;
+  @IsOptional() @IsEnum(MemberIdYearMode) yearMode?: MemberIdYearMode;
 }
 
 class AssetKindQuery {
@@ -212,6 +264,24 @@ export class SettingsController {
       pricesIncludeGst: dto.pricesIncludeGst,
       gstin: dto.gstin ?? null,
       gstLegalName: dto.gstLegalName ?? null,
+      ...(dto.paperWidthMm !== undefined
+        ? { paperWidthMm: dto.paperWidthMm }
+        : {}),
+      ...(dto.memberIdPrefix !== undefined
+        ? { memberIdPrefix: dto.memberIdPrefix.trim().toUpperCase() }
+        : {}),
+      ...(dto.memberIdSeparator !== undefined
+        ? { memberIdSeparator: dto.memberIdSeparator }
+        : {}),
+      ...(dto.memberIdDigits !== undefined
+        ? { memberIdDigits: dto.memberIdDigits }
+        : {}),
+      ...(dto.memberIdStartNumber !== undefined
+        ? { memberIdStartNumber: dto.memberIdStartNumber }
+        : {}),
+      ...(dto.memberIdYearMode !== undefined
+        ? { memberIdYearMode: dto.memberIdYearMode }
+        : {}),
     };
     await this.prisma.gymSettings.upsert({
       where: { id: 1 },
@@ -219,6 +289,78 @@ export class SettingsController {
       update: data,
     });
     return this.getWithAssets();
+  }
+
+  /** Updates default receipt thermal paper width (80 / 100 / 120 mm) for future receipts. */
+  @Put('paper')
+  @Roles('ADMIN')
+  async putPaper(@Body() dto: PaperSettingsDto) {
+    try {
+      await this.prisma.gymSettings.update({
+        where: { id: 1 },
+        data: { paperWidthMm: dto.paperWidthMm },
+      });
+      return this.getWithAssets();
+    } catch (e) {
+      if (isPrismaError(e, 'P2025')) {
+        throw new NotFoundException('Gym settings have not been configured yet');
+      }
+      throw e;
+    }
+  }
+
+  /** Updates Member ID generation format for future members (existing Member IDs stay untouched). */
+  @Put('member-id')
+  @Roles('ADMIN')
+  async putMemberIdConfig(@Body() dto: MemberIdConfigDto) {
+    try {
+      await this.prisma.gymSettings.update({
+        where: { id: 1 },
+        data: {
+          memberIdPrefix: dto.memberIdPrefix.trim().toUpperCase(),
+          memberIdSeparator: dto.memberIdSeparator,
+          memberIdDigits: dto.memberIdDigits,
+          memberIdStartNumber: dto.memberIdStartNumber,
+          memberIdYearMode: dto.memberIdYearMode,
+        },
+      });
+      return this.getWithAssets();
+    } catch (e) {
+      if (isPrismaError(e, 'P2025')) {
+        throw new NotFoundException('Gym settings have not been configured yet');
+      }
+      throw e;
+    }
+  }
+
+  /** Live format preview for Admin Settings; does not consume a Member ID. */
+  @Get('member-id/preview')
+  @Roles('ADMIN')
+  async previewMemberId(@Query() q: MemberIdPreviewQuery) {
+    return this.prisma.withRetry(async () => {
+      const s = await this.prisma.gymSettings.findUnique({
+        where: { id: 1 },
+      });
+      const fmt = {
+        prefix: (q.prefix ?? s?.memberIdPrefix ?? 'BNB').trim().toUpperCase(),
+        separator: q.separator ?? s?.memberIdSeparator ?? '-',
+        digits: q.digits ?? s?.memberIdDigits ?? 4,
+        startNumber: q.startNumber ?? s?.memberIdStartNumber ?? 1,
+        yearMode: q.yearMode ?? s?.memberIdYearMode ?? MemberIdYearMode.NONE,
+      };
+      const scopeKey = memberIdScopeKey(fmt.yearMode);
+      const counter = await this.prisma.memberIdCounter.findUnique({
+        where: { scopeKey },
+      });
+      const nextSequence = counter
+        ? Math.max(counter.lastNumber + 1, fmt.startNumber)
+        : fmt.startNumber;
+      return {
+        sample: formatMemberId(fmt, nextSequence),
+        nextSequence,
+        scopeKey,
+      };
+    });
   }
 
   /** Sets the logo printed on receipts issued from now on. Body: the PNG or JPEG file itself. */
@@ -423,7 +565,9 @@ export class AssetsController {
   @Header('Cache-Control', 'public, max-age=31536000, immutable')
   @Header('Cross-Origin-Resource-Policy', 'cross-origin')
   async get(@Param('id', ParseUUIDPipe) id: string) {
-    const asset = await this.prisma.mediaAsset.findUnique({ where: { id } });
+    const asset = await this.prisma.withRetry(() =>
+      this.prisma.mediaAsset.findUnique({ where: { id } }),
+    );
     if (!asset) throw new NotFoundException('Asset not found');
     const buffer =
       asset.storageProvider === 's3'
@@ -448,7 +592,9 @@ export class LogosController {
   @Header('Cross-Origin-Resource-Policy', 'cross-origin') // shown in <img> on the web app's origin
   async get(@Param('sha256') sha256: string) {
     const logo = /^[0-9a-f]{64}$/.test(sha256)
-      ? await this.prisma.logo.findUnique({ where: { sha256 } })
+      ? await this.prisma.withRetry(() =>
+          this.prisma.logo.findUnique({ where: { sha256 } }),
+        )
       : null;
     if (!logo) throw new NotFoundException('Logo not found');
     return new StreamableFile(Buffer.from(logo.data), {

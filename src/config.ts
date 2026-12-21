@@ -45,12 +45,6 @@ export class AppConfig {
   readonly trustProxy = Number(process.env.TRUST_PROXY ?? 0);
   /** API docs at /api/docs, only when asked for: they map every open route. */
   readonly swaggerEnabled = process.env.SWAGGER_ENABLED === 'true';
-  /** Google Sheets receipt history (docs/GOOGLE-SHEETS.md). Both or neither. */
-  readonly googleSheetId = process.env.GOOGLE_SHEETS_ID?.trim() || undefined;
-  readonly googleSheetTab = process.env.GOOGLE_SHEETS_TAB?.trim() || 'Receipts';
-  /** Path to the service account's JSON key, kept outside the project folder. */
-  readonly googleKeyFile =
-    process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE?.trim() || undefined;
 
   /** JWT signing secret for admin access tokens. Required outside test mode. */
   readonly jwtAccessSecret =

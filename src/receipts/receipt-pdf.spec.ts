@@ -25,6 +25,7 @@ function receipt(extra: Partial<Record<string, unknown>> = {}) {
     receiptNumber: 'BNB/26-27/00042',
     issuedAt: new Date('2026-12-15T13:15:00Z'),
     status: 'ISSUED',
+    paperWidthMm: 80,
     gstApplied: false,
     pricesIncludeGst: true,
     issuer: {
@@ -212,6 +213,16 @@ describe('receipt PDF layout', () => {
     expect(lines.filter((l) => l.includes('BNB/26-27/00042'))).toEqual([]);
   });
 
+  it('prints "Customer: -" for product-only receipts without customer details', () => {
+    for (const memberName of ['Walk-in', '-', '']) {
+      const lines = texts(
+        layoutReceipt(receipt({ memberName, memberCode: null, membershipType: null }), 'thermal')[0],
+      ).map((t) => t.text);
+      expect(lines).toContain('Customer: -');
+      expect(lines.some((l) => l.includes('Walk-in'))).toBe(false);
+    }
+  });
+
   it('draws the reference receipt: dividers, the solid line over a bold TOTAL, item quantities', () => {
     const page = layoutReceipt(
       receipt({
@@ -317,6 +328,38 @@ describe('receipt PDF layout', () => {
     expect(hiddenLines).not.toContain('PAYMENT');
     expect(hiddenLines).not.toContain('**** 1004');
     expect(hiddenLines).toContain('TOTAL');
+  });
+
+  it('defaults omitted paper width to 100 mm and lays out 80 mm, 100 mm, and 120 mm cleanly', async () => {
+    const mm = 72 / 25.4;
+    const defaulted = layoutReceipt(receipt({ paperWidthMm: undefined }), 'thermal');
+    expect(defaulted).toHaveLength(1);
+    expect(defaulted[0].width).toBeCloseTo(100 * mm, 1);
+    expectClean(defaulted);
+
+    for (const widthMm of [80, 100, 120] as const) {
+      const r = receipt({
+        paperWidthMm: widthMm,
+        memberName: 'Venkataraghavan Subramaniam Ramachandran',
+        items: [item(1, 'Half Yearly Personal Training Combo Plan', '14000', 2)],
+      });
+      const thermalPages = layoutReceipt(r, 'thermal');
+      expect(thermalPages).toHaveLength(1);
+      expect(thermalPages[0].width).toBeCloseTo(widthMm * mm, 1);
+      expectClean(thermalPages);
+
+      const a4Pages = layoutReceipt(r, 'a4');
+      expect(a4Pages[0].width).toBeCloseTo(595.28, 1);
+      expectClean(a4Pages);
+
+      const pdf = await renderReceiptPdf(r, 'thermal');
+      const box = pdf
+        .toString('latin1')
+        .match(/\/MediaBox \[0 0 ([\d.]+) ([\d.]+)\]/)!
+        .slice(1)
+        .map(Number);
+      expect(box[0]).toBeCloseTo(widthMm * mm, 1);
+    }
   });
 });
 

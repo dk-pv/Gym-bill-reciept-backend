@@ -83,11 +83,13 @@ export class AuthService implements OnModuleInit {
   async login(identifier: string, password: string, res: Response) {
     const normalized = identifier.trim().toLowerCase();
     const admin = normalized
-      ? await this.prisma.adminUser.findFirst({
-          where: {
-            OR: [{ username: normalized }, { email: normalized }],
-          },
-        })
+      ? await this.prisma.withRetry(() =>
+          this.prisma.adminUser.findFirst({
+            where: {
+              OR: [{ username: normalized }, { email: normalized }],
+            },
+          }),
+        )
       : null;
 
     const ok = await this.verifyPassword(
@@ -149,10 +151,12 @@ export class AuthService implements OnModuleInit {
       throw new UnauthorizedException('Session expired');
     }
 
-    const session = await this.prisma.adminSession.findUnique({
-      where: { id: payload.sid },
-      include: { admin: true },
-    });
+    const session = await this.prisma.withRetry(() =>
+      this.prisma.adminSession.findUnique({
+        where: { id: payload.sid },
+        include: { admin: true },
+      }),
+    );
     const now = new Date();
     if (
       !session ||
@@ -167,9 +171,17 @@ export class AuthService implements OnModuleInit {
 
     const presentedHash = sha256(refreshToken);
     if (!sameHash(presentedHash, session.refreshTokenHash)) {
-      // Refresh token replay detected: revoke the entire session immediately.
-      await this.prisma.adminSession.update({
-        where: { id: session.id },
+      const msSinceLastUse = session.lastUsedAt
+        ? now.getTime() - session.lastUsedAt.getTime()
+        : Infinity;
+      if (msSinceLastUse < 2_000) {
+        // Concurrent request racing immediately after an adjacent rotation: reject this caller
+        // without revoking the legitimate active session or wiping newly issued cookies.
+        throw new UnauthorizedException('Session refresh already in progress');
+      }
+      // Genuine refresh token replay detected outside any race window: revoke the session.
+      await this.prisma.adminSession.updateMany({
+        where: { id: session.id, revokedAt: null },
         data: { revokedAt: now },
       });
       this.clearSessionCookies(res);
@@ -182,14 +194,31 @@ export class AuthService implements OnModuleInit {
       session.admin.role,
       session.id,
     );
-    await this.prisma.adminSession.update({
-      where: { id: session.id },
+    // Atomic CAS: only rotate if refreshTokenHash still matches and session wasn't concurrently updated/revoked.
+    const { count } = await this.prisma.adminSession.updateMany({
+      where: {
+        id: session.id,
+        refreshTokenHash: presentedHash,
+        revokedAt: null,
+        expiresAt: { gt: now },
+      },
       data: {
         refreshTokenHash: sha256(rotated.refreshToken),
         expiresAt: rotated.expiresAt,
         lastUsedAt: now,
       },
     });
+    if (count === 0) {
+      const latest = await this.prisma.withRetry(() =>
+        this.prisma.adminSession.findUnique({ where: { id: session.id } }),
+      );
+      if (!latest || latest.revokedAt || latest.expiresAt <= now) {
+        this.clearSessionCookies(res);
+        throw new UnauthorizedException('Session expired');
+      }
+      // Concurrent refresh already rotated this session; don't overwrite its new cookie or revoke.
+      throw new UnauthorizedException('Session refresh already in progress');
+    }
     this.setSessionCookies(res, rotated.accessToken, rotated.refreshToken);
     return {
       id: session.admin.id,

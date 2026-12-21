@@ -11,17 +11,20 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  Req,
   StreamableFile,
 } from '@nestjs/common';
 import { ApiHeader, ApiProduces, ApiQuery, ApiTags } from '@nestjs/swagger';
-import { Roles } from '../auth/auth.guard.js';
+import {
+  type AuthenticatedRequest,
+  OptionalAuth,
+  Roles,
+} from '../auth/auth.guard.js';
 import { ReceiptsService } from './receipts.service.js';
 import { PdfFormat, renderReceiptPdf } from './receipt-pdf.js';
 import { FontsController } from './receipt-fonts.js';
-import { SheetsModule } from '../sheets/sheets.js';
 import {
   CreateReceiptDto,
-  DraftReceiptPdfDto,
   ListReceiptsQuery,
   QuoteReceiptDto,
   ReissueReceiptDto,
@@ -58,39 +61,23 @@ export class ReceiptsController {
     return this.receipts.quote(dto);
   }
 
-  /** Renders an unsaved receipt PDF without saving or consuming an official receipt number. */
-  @Post('preview-pdf')
-  @HttpCode(200)
-  @ApiProduces('application/pdf')
-  @ApiQuery({ name: 'format', enum: ['a4', 'thermal'], required: false })
-  async draftPdf(
-    @Body() dto: DraftReceiptPdfDto,
-    @Query('format') format?: string,
-  ) {
-    if (format !== undefined && format !== 'a4' && format !== 'thermal') {
-      throw new BadRequestException('format must be a4 or thermal');
-    }
-    const { receipt, images } = await this.receipts.draftPdfData(dto);
-    const pdf = await renderReceiptPdf(
-      receipt,
-      (format ?? 'thermal') as PdfFormat,
-      images,
-    );
-    return new StreamableFile(pdf, {
-      type: 'application/pdf',
-      disposition: 'inline; filename="BAR-N-BOX-Draft-Receipt.pdf"',
-    });
-  }
-
   /** Issues a receipt. Retrying with the same Idempotency-Key returns the same receipt. */
   @Post()
+  @OptionalAuth()
   @IdempotencyHeader()
   create(
     @Body() dto: CreateReceiptDto,
     @Headers('idempotency-key') key: string | undefined,
     @Ip() client: string,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.receipts.issue(dto, idempotencyKey(key), client);
+    return this.receipts.issue(
+      dto,
+      idempotencyKey(key),
+      client,
+      undefined,
+      req.admin,
+    );
   }
 
   /** Receipt history, newest first. */
@@ -141,17 +128,25 @@ export class ReceiptsController {
 
   /** Corrects a receipt: voids it (if still issued) and issues its replacement atomically. */
   @Post(':id/reissue')
+  @OptionalAuth()
   @IdempotencyHeader()
   reissue(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() { reason, ...dto }: ReissueReceiptDto,
     @Headers('idempotency-key') key: string | undefined,
     @Ip() client: string,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.receipts.issue(dto, idempotencyKey(key), client, {
-      originalId: id,
-      reason,
-    });
+    return this.receipts.issue(
+      dto,
+      idempotencyKey(key),
+      client,
+      {
+        originalId: id,
+        reason,
+      },
+      req.admin,
+    );
   }
 }
 
@@ -161,16 +156,33 @@ export class ReceiptsController {
 export class AdminReceiptsController {
   constructor(private readonly receipts: ReceiptsService) {}
 
-  /** Full saved receipt history with search, date filters, status, and Sheet sync status. */
+  /** Full saved receipt history with search, date filters, status, and payment method filters. */
   @Get()
   list(@Query() query: ListReceiptsQuery) {
     return this.receipts.list(query);
   }
 }
 
+@ApiTags('receipts')
+@Controller('admin/dashboard')
+@Roles('ADMIN')
+export class AdminDashboardController {
+  constructor(private readonly receipts: ReceiptsService) {}
+
+  /** Admin dashboard KPIs and recent saved receipts (IST calendar bounds). */
+  @Get()
+  summary() {
+    return this.receipts.dashboard();
+  }
+}
+
 @Module({
-  imports: [SheetsModule],
-  controllers: [ReceiptsController, AdminReceiptsController, FontsController],
+  controllers: [
+    ReceiptsController,
+    AdminReceiptsController,
+    AdminDashboardController,
+    FontsController,
+  ],
   providers: [ReceiptsService],
 })
 export class ReceiptsModule {}

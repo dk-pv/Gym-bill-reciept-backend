@@ -23,10 +23,9 @@ import {
   CardType,
   PaymentMethod,
   ReceiptStatus,
-  SheetSyncStatus,
 } from '../generated/prisma/enums.js';
 import { MONEY_PATTERN } from '../common/money.js';
-import { PHONE_PATTERN } from '../settings/settings.controller.js';
+import { IsInternationalPhone } from '../common/phone.js';
 import { ReceiptText } from './receipt-fonts.js';
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -40,16 +39,35 @@ const MONEY_MESSAGE = {
 export class ReceiptLineDto {
   @IsUUID() catalogueItemId: string;
   @IsInt() @Min(1) @Max(1000) quantity: number;
+  /** Accepted only for VARIABLE-priced membership plans; fixed item prices always come from the database. */
+  @IsOptional()
+  @Matches(/^\d+(\.\d{1,2})?$/, {
+    message: 'unitPrice must be an amount like "3500" or "3500.00"',
+  })
+  unitPrice?: string;
 }
 
-/** Prices and totals are never accepted from the client: only item ids and quantities. */
+/** Fixed prices and totals are always computed on the server from database records. */
 export class CreateReceiptDto {
-  @IsString() @Length(1, 120) @ReceiptText() memberName: string;
+  @IsOptional() @IsUUID() memberId?: string;
+  @IsOptional() @IsUUID() membershipPlanId?: string;
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    value === '' ? undefined : value,
+  )
+  @IsString()
+  @Length(1, 120)
+  @Matches(/\S/, { message: 'memberName must not be blank' })
+  @ReceiptText()
+  memberName?: string;
   @IsOptional() @IsString() @Length(1, 40) @ReceiptText() memberCode?: string;
   @IsOptional()
-  @Matches(PHONE_PATTERN, {
-    message: 'memberPhone must be 10-13 digits, optionally starting with +',
-  })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() || undefined : value,
+  )
+  @IsInternationalPhone(
+    'memberPhone must be a valid mobile number (include country code like +91 or +971)',
+  )
   memberPhone?: string;
   @IsOptional() @IsString() @Length(1, 60) @ReceiptText() membershipType?: string;
   /** India calendar date, YYYY-MM-DD. */
@@ -107,44 +125,6 @@ export class QuoteReceiptDto extends PickType(CreateReceiptDto, [
   'amountReceived',
 ] as const) {}
 
-/** Unsaved receipt payload for generating an 80 mm / A4 PDF without consuming a receipt number. */
-export class DraftReceiptPdfDto extends QuoteReceiptDto {
-  @IsOptional() @IsString() @MaxLength(120) @ReceiptText() memberName?: string;
-  @IsOptional() @IsString() @Length(1, 40) @ReceiptText() memberCode?: string;
-  @IsOptional()
-  @Matches(PHONE_PATTERN, {
-    message: 'memberPhone must be 10-13 digits, optionally starting with +',
-  })
-  memberPhone?: string;
-  @IsOptional() @IsString() @Length(1, 60) @ReceiptText() membershipType?: string;
-  @IsOptional()
-  @Matches(DATE_ONLY)
-  @IsISO8601({ strict: true })
-  membershipEnd?: string;
-  @IsIn(ACTIVE_PAYMENT_METHODS) paymentMethod: PaymentMethod;
-  @IsOptional() @IsEnum(CardType) cardType?: CardType;
-  @IsOptional()
-  @IsString()
-  @Matches(CARD_LAST_FOUR_PATTERN, {
-    message: 'cardLastFour must be exactly 4 numeric digits',
-  })
-  cardLastFour?: string;
-  @IsOptional()
-  @Transform(({ value }: { value: unknown }) =>
-    typeof value === 'string' ? value.trim() : value,
-  )
-  @IsString()
-  @MaxLength(100)
-  @ReceiptText()
-  @Matches(UPI_ID_PATTERN, {
-    message: 'upiId must be a valid UPI ID (e.g. name@okaxis)',
-  })
-  upiId?: string;
-  @IsOptional() @IsBoolean() showPaymentDetails?: boolean;
-  @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) notes?: string;
-  @IsOptional() @IsUUID() reissuedFromId?: string;
-}
-
 export class VoidReceiptDto {
   @IsString() @Length(3, 300) @ReceiptText() reason: string;
 }
@@ -166,7 +146,7 @@ export class ListReceiptsQuery {
   @Matches(/^\P{Cc}*$/u, { message: 'q must not contain control characters' })
   q?: string;
   @IsOptional() @IsEnum(ReceiptStatus) status?: ReceiptStatus;
-  @IsOptional() @IsEnum(SheetSyncStatus) sheetStatus?: SheetSyncStatus;
+  @IsOptional() @IsEnum(PaymentMethod) paymentMethod?: PaymentMethod;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page: number = 1;
   @IsOptional()
   @Type(() => Number)

@@ -587,55 +587,49 @@ describe('Billing (e2e)', () => {
       expect(await prisma.receiptCounter.findMany()).toEqual(counters);
     });
 
-    it('renders an 80 mm PDF for an unsaved draft without saving or consuming a receipt number', async () => {
+    it('rejects unsaved preview-pdf and requires an existing saved receipt for PDF export (no duplicate numbers)', async () => {
       const before = await prisma.receipt.count();
       const counters = await prisma.receiptCounter.findMany();
-      const temp = await addItem({ name: 'TEST - Draft Check', price: '500' });
-      try {
+      // Unsaved draft PDF export must be rejected on the backend (save-first enforcement).
+      await agent
+        .post('/api/v1/receipts/preview-pdf?format=thermal')
+        .set(CSRF)
+        .send({
+          memberName: 'Draft Member',
+          items: [{ catalogueItemId: monthly.id, quantity: 1 }],
+          paymentMethod: 'CASH',
+        })
+        .expect(404);
+      expect(await prisma.receipt.count()).toBe(before);
+      expect(await prisma.receiptCounter.findMany()).toEqual(counters);
+
+      // Save once, then export repeatedly without creating extra receipts or advancing numbering.
+      const saved = await issue(simpleReceipt()).expect(201);
+      const countAfterSave = await prisma.receipt.count();
+      const countersAfterSave = await prisma.receiptCounter.findMany();
+      for (let i = 0; i < 2; i++) {
         const res = await agent
-          .post('/api/v1/receipts/preview-pdf?format=thermal')
-          .set(CSRF)
-          .send({
-            memberName: 'Draft Member',
-            items: [{ catalogueItemId: temp.id, quantity: 2 }],
-            paymentMethod: 'CASH',
-            amountReceived: '1000',
-          })
+          .get(`/api/v1/receipts/${saved.body.id}/pdf?format=thermal`)
           .buffer(true)
           .parse(binary)
           .expect(200);
         expect(res.headers['content-type']).toBe('application/pdf');
-        expect(res.headers['content-disposition']).toContain('BAR-N-BOX-Draft-Receipt.pdf');
         expect((res.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
-        // No database row and no counter increment.
-        expect(await prisma.receipt.count()).toBe(before);
-        expect(await prisma.receiptCounter.findMany()).toEqual(counters);
-        // Missing CSRF or insufficient cash is still refused.
-        await agent
-          .post('/api/v1/receipts/preview-pdf')
-          .send({ items: [{ catalogueItemId: temp.id, quantity: 1 }], paymentMethod: 'CASH' })
-          .expect(403);
-        await agent
-          .post('/api/v1/receipts/preview-pdf')
-          .set(CSRF)
-          .send({
-            items: [{ catalogueItemId: temp.id, quantity: 1 }],
-            paymentMethod: 'CASH',
-            amountReceived: '100',
-          })
-          .expect(400);
-      } finally {
-        await agent
-          .patch(`/api/v1/catalogue/${temp.id}`)
-          .set(CSRF)
-          .send({ active: false })
-          .expect(200);
       }
-      // Next saved receipt still gets the very next gapless number.
-      const prevLast = counters.reduce((max, c) => Math.max(max, c.lastNumber), 0);
-      const saved = await issue(simpleReceipt()).expect(201);
-      const seq = Number(saved.body.receiptNumber.split('/').at(-1));
-      expect(seq).toBe(prevLast + 1);
+      expect(await prisma.receipt.count()).toBe(countAfterSave);
+      expect(await prisma.receiptCounter.findMany()).toEqual(countersAfterSave);
+      expect(saved.body.createdByUsername).toBe('testadmin');
+      expect(saved.body.createdByAdminId).toEqual(expect.any(String));
+    });
+
+    it('supports product-only Walk-in receipts without member registration', async () => {
+      const saved = await issue({
+        items: [{ catalogueItemId: towel.id, quantity: 2 }],
+        paymentMethod: 'CASH',
+      }).expect(201);
+      expect(saved.body.memberName).toBe('Walk-in');
+      expect(saved.body.memberId).toBeNull();
+      expect(saved.body.total).toBe('199');
     });
   });
 
@@ -785,35 +779,17 @@ describe('Billing (e2e)', () => {
       expect(stillThere.body.voidReason).toBeNull();
     });
 
-    it('queues every receipt for Google Sheets with the receipt, and again when it is voided', async () => {
+    it('does not expose removed Google Sheets routes when issuing or voiding a receipt', async () => {
       const r = (await issue(simpleReceipt()).expect(201)).body;
-      expect(r.sheetSync).toMatchObject({ status: 'PENDING' });
-      const queued = await prisma.sheetSync.findUniqueOrThrow({
-        where: { receiptId: r.id },
-      });
-      expect(queued.revision).toBe(1);
+      expect(r.sheetSync).toBeUndefined();
+      expect(r.sheetStatus).toBeUndefined();
       await agent
         .post(`/api/v1/receipts/${r.id}/void`)
         .set(CSRF)
         .send({ reason: 'Wrong member' })
         .expect(200);
-      const requeued = await prisma.sheetSync.findUniqueOrThrow({
-        where: { receiptId: r.id },
-      });
-      expect(requeued).toMatchObject({ status: 'PENDING', revision: 2 });
-      const status = await agent.get('/api/v1/sheets/status').expect(200);
-      expect(status.body).toMatchObject({ configured: false, problem: null });
-      expect(status.body.pending).toBeGreaterThan(0);
-      // Sheets is not set up here: the receipt reads "not configured", not pending.
-      const detail = await agent.get(`/api/v1/receipts/${r.id}`).expect(200);
-      expect(detail.body.sheetStatus).toBe('NOT_CONFIGURED');
-      const list = await agent
-        .get('/api/v1/receipts')
-        .query({ q: r.receiptNumber })
-        .expect(200);
-      expect(
-        list.body.data.find((x: { id: string }) => x.id === r.id),
-      ).toMatchObject({ sheetStatus: 'NOT_CONFIGURED' });
+      await agent.get('/api/v1/sheets/status').expect(404);
+      await agent.post('/api/v1/sheets/retry').set(CSRF).expect(404);
     });
   });
 
@@ -984,7 +960,7 @@ describe('Billing (e2e)', () => {
       }
       expect(sizes.a4).toEqual([595.28, 841.89]);
       const [width, height] = sizes.thermal;
-      expect(width).toBeCloseTo(226.77, 1); // 80 mm
+      expect(width).toBeCloseTo(283.46, 1); // 100 mm default
       expect(height).toBeGreaterThan(500); // grew with the 12 lines
       expect(height).toBeLessThan(1000); // but no blank tail
       await agent
@@ -1046,9 +1022,11 @@ describe('Billing (e2e)', () => {
         expect(health.body).toEqual({
           status: 'error',
           database: 'down',
+          reason: 'database_unavailable',
+          category: 'Database unavailable',
           message: DB_UNREACHABLE,
         });
-        for (const path of ['/api/v1/catalogue', '/api/v1/sheets/status']) {
+        for (const path of ['/api/v1/catalogue', '/api/v1/plans']) {
           const failed = await request(server).get(path).expect(503);
           expect(failed.body).toEqual({ statusCode: 503, message: DB_UNREACHABLE });
         }
@@ -1083,17 +1061,19 @@ describe('Billing (e2e)', () => {
           status: 'error',
           database: 'up',
           schema: 'not set up',
+          reason: 'schema_not_ready',
+          category: 'Schema not ready',
           pending: MIGRATIONS,
           message: DB_NOT_SET_UP,
         });
         // Readable by the web app even without CORS, to tell a stopped server from a refused page.
         expect(health.headers['cross-origin-resource-policy']).toBe('cross-origin');
-        for (const path of ['/api/v1/settings', '/api/v1/catalogue', '/api/v1/sheets/status']) {
+        for (const path of ['/api/v1/settings', '/api/v1/catalogue', '/api/v1/plans']) {
           const failed = await request(server).get(path).expect(503);
           expect(failed.body).toEqual({ statusCode: 503, message: DB_NOT_SET_UP });
         }
         expect(logged.mock.calls.map((c) => String(c[0]))).toContain(
-          'GET /api/v1/sheets/status failed: database not set up: table gym_billing.sheet_sync is missing (P2021). Apply the migrations.',
+          'GET /api/v1/catalogue failed: database not set up: table gym_billing.catalogue_items is missing (P2021). Apply the migrations.',
         );
         // Said once at start too, not only as failing requests.
         await vi.waitFor(() =>

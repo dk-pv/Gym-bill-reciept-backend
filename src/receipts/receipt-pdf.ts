@@ -33,10 +33,56 @@ const A4 = { width: 595.28, height: 841.89, margin: 15 * MM };
  */
 export const PAPER = '#D8CCB4';
 export const INK = '#1E1A15';
-const WIDTH = 80 * MM; // paper
-const PADDING = 5.5 * MM; // 69 mm print area, inside the printer's 72 mm
-const BASE_SIZE = 8.4; // pt
-const LINE = 1.6; // line height, in font sizes
+
+export type SupportedPaperWidth = 80 | 100 | 120;
+
+interface PaperLayoutSpec {
+  widthMm: SupportedPaperWidth;
+  widthPt: number;
+  paddingPt: number;
+  baseSizePt: number;
+  lineHeight: number;
+  logoMaxHeightPt: number;
+  a4Scale: number;
+}
+
+const PAPER_SPECS: Record<SupportedPaperWidth, PaperLayoutSpec> = {
+  80: {
+    widthMm: 80,
+    widthPt: 80 * MM,
+    paddingPt: 5.5 * MM,
+    baseSizePt: 8.4,
+    lineHeight: 1.6,
+    logoMaxHeightPt: 18 * MM,
+    a4Scale: 1.5,
+  },
+  100: {
+    widthMm: 100,
+    widthPt: 100 * MM,
+    paddingPt: 6.5 * MM,
+    baseSizePt: 9.0,
+    lineHeight: 1.58,
+    logoMaxHeightPt: 21 * MM,
+    a4Scale: 1.35,
+  },
+  120: {
+    widthMm: 120,
+    widthPt: 120 * MM,
+    paddingPt: 7.5 * MM,
+    baseSizePt: 9.6,
+    lineHeight: 1.55,
+    logoMaxHeightPt: 24 * MM,
+    a4Scale: 1.25,
+  },
+};
+
+export function resolvePaperSpec(widthMm?: number | null): PaperLayoutSpec {
+  if (widthMm === 80 || widthMm === 100 || widthMm === 120) {
+    return PAPER_SPECS[widthMm];
+  }
+  return PAPER_SPECS[100];
+}
+
 const TITLE = 1.33; // title size, in body sizes
 /** Block heights, in body sizes: a dashed divider, the solid line over TOTAL, a blank gap. */
 const RULE_H = 2.4;
@@ -122,14 +168,20 @@ const SHAPED_SCRIPTS = new Set(['noto-sans-tamil', 'noto-sans-malayalam']);
  * The baseline within a line, in font sizes, where a browser puts it: half the leading, then
  * the first font's ascent. Keeps the PDF's lines where the preview's are.
  */
-const BASELINE = (() => {
+const ASCENT_HALF = (() => {
   const f = RECEIPT_FONTS[0].font;
-  return LINE / 2 + (f.ascent + f.descent) / 2 / f.unitsPerEm;
+  return (f.ascent + f.descent) / 2 / f.unitsPerEm;
 })();
 
-function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
-  const inner = (WIDTH - 2 * PADDING) * scale;
-  const base = BASE_SIZE * scale;
+function layoutKit(
+  doc: PDFKit.PDFDocument,
+  spec: PaperLayoutSpec,
+  scale: number,
+) {
+  const inner = (spec.widthPt - 2 * spec.paddingPt) * scale;
+  const base = spec.baseSizePt * scale;
+  const lineH = spec.lineHeight;
+  const baseline = lineH / 2 + ASCENT_HALF;
 
   const measure = (text: string, size: number) =>
     fontRuns(text).reduce(
@@ -185,7 +237,7 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
     const w = measure(text, size);
     const left =
       align === 'left' ? x : align === 'right' ? x + width - w : x + (width - w) / 2;
-    return { t: 'text', text, x: left, y: top + size * BASELINE, size, width: w, bold };
+    return { t: 'text', text, x: left, y: top + size * baseline, size, width: w, bold };
   };
 
   const line = (heightRel: number, dashed: boolean): Block => {
@@ -199,9 +251,9 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
       const size = base * rel;
       const lines = wrap(text, inner, size);
       return {
-        height: lines.length * size * LINE,
+        height: lines.length * size * lineH,
         prims: lines.map((l, i) =>
-          textLine(l, 0, inner, i * size * LINE, size, align, bold),
+          textLine(l, 0, inner, i * size * lineH, size, align, bold),
         ),
       };
     },
@@ -228,7 +280,7 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
       }
       const ls = wrap(left, leftW, size);
       const rs = wrap(right, rightW, size);
-      const lh = size * LINE;
+      const lh = size * lineH;
       return {
         height: Math.max(ls.length, rs.length) * lh,
         prims: [
@@ -247,7 +299,7 @@ function layoutKit(doc: PDFKit.PDFDocument, scale: number) {
     gap: (rel = GAP_H): Block => ({ height: base * rel, prims: [] }),
     image(data: Buffer): Block {
       const img = doc.openImage(data);
-      const [boxW, boxH] = [inner * 0.6, 18 * MM * scale];
+      const [boxW, boxH] = [inner * 0.6, spec.logoMaxHeightPt * scale];
       const k = Math.min(boxW / img.width, boxH / img.height);
       const [w, h] = [img.width * k, img.height * k];
       return {
@@ -327,7 +379,11 @@ function receiptBlocks(
     ),
   );
   b.push(k.rule());
-  b.push(k.text(`MEMBER: ${r.memberName}`, 'left'));
+  const blankCustomer =
+    !r.memberName?.trim() || r.memberName === '-' || r.memberName === 'Walk-in';
+  b.push(
+    k.text(blankCustomer ? 'Customer: -' : `MEMBER: ${r.memberName}`, 'left'),
+  );
   b.push(k.text(`MEMBER ID: ${r.memberCode ?? '-'}`, 'left'));
   b.push(k.text(`MEMBERSHIP: ${r.membershipType ?? '-'}`, 'left'));
   b.push(k.rule());
@@ -423,10 +479,11 @@ export function layoutReceipt(
   logoOrImages?: Buffer | ReceiptPdfImages,
   doc = newDocument(''),
 ): Page[] {
-  const scale = format === 'a4' ? 1.5 : 1;
-  const k = layoutKit(doc, scale);
+  const spec = resolvePaperSpec(r.paperWidthMm);
+  const scale = format === 'a4' ? spec.a4Scale : 1;
+  const k = layoutKit(doc, spec, scale);
   const blocks = receiptBlocks(r, k, normalizeImages(logoOrImages));
-  const pad = PADDING * scale;
+  const pad = spec.paddingPt * scale;
 
   if (format === 'thermal') {
     const height = blocks.reduce((h, b) => h + b.height, 0) + 2 * pad;
@@ -438,16 +495,16 @@ export function layoutReceipt(
     }
     return [
       {
-        width: WIDTH,
+        width: spec.widthPt,
         height,
-        paper: { x: 0, y: 0, w: WIDTH, h: height },
+        paper: { x: 0, y: 0, w: spec.widthPt, h: height },
         prims,
       },
     ];
   }
 
   // A4: whole rows only; a continuation line heads every further page.
-  const paperW = WIDTH * scale;
+  const paperW = spec.widthPt * scale;
   const x0 = (A4.width - paperW) / 2;
   const top = A4.margin;
   const bottom = A4.height - A4.margin - pad;
