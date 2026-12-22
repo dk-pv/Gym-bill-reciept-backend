@@ -23,12 +23,14 @@ import {
 } from './database/prisma.service.js';
 import { CsrfGuard } from './common/http.js';
 import { AuthModule } from './auth/auth.module.js';
+import { AuditModule } from './audit/audit.module.js';
 import { AdminAuthGuard } from './auth/auth.guard.js';
 import { SettingsModule } from './settings/settings.controller.js';
 import { CatalogueModule } from './catalogue/catalogue.controller.js';
 import { PlansModule } from './plans/plans.controller.js';
 import { MembersModule } from './members/members.controller.js';
 import { ReceiptsModule } from './receipts/receipts.controller.js';
+import { StaffModule } from './staff/staff.controller.js';
 
 /** Requests per client IP per minute, across all routes. */
 export const RATE_LIMIT = 300;
@@ -91,6 +93,7 @@ export class HealthController {
 @Module({
   imports: [
     CoreModule,
+    AuditModule,
     AuthModule,
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: RATE_LIMIT }]),
     SettingsModule,
@@ -98,6 +101,7 @@ export class HealthController {
     PlansModule,
     MembersModule,
     ReceiptsModule,
+    StaffModule,
   ],
   controllers: [HealthController],
   providers: [

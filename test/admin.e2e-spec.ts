@@ -18,6 +18,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
   let app: NestExpressApplication;
   let prisma: PrismaService;
   let config: AppConfig;
+  let originalSettings: Record<string, unknown> | null = null;
   let admin: Awaited<ReturnType<typeof adminClient>>;
   let itemId: string;
 
@@ -25,6 +26,9 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     app = await createApp();
     prisma = app.get(PrismaService);
     config = app.get(AppConfig);
+    originalSettings = (await prisma.gymSettings.findUnique({
+      where: { id: 1 },
+    })) as unknown as Record<string, unknown> | null;
     admin = await adminClient(app);
     await admin
       .put('/api/v1/settings')
@@ -42,14 +46,43 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     const item = await admin
       .post('/api/v1/catalogue')
       .set(CSRF)
-      .send({ name: 'Admin Test Plan', price: '1500' })
+      .send({ name: 'Admin Test Plan', price: '1500', sacCode: '999723' })
       .expect(201);
     itemId = item.body.id;
   });
 
-  afterAll(() => app.close());
+  afterAll(async () => {
+    if (originalSettings) {
+      await prisma.gymSettings.update({
+        where: { id: 1 },
+        data: {
+          businessName: originalSettings.businessName as string,
+          address: originalSettings.address as string,
+          city: (originalSettings.city as string | null) ?? null,
+          state: (originalSettings.state as string | null) ?? null,
+          pinCode: (originalSettings.pinCode as string | null) ?? null,
+          phone: (originalSettings.phone as string | null) ?? null,
+          email: (originalSettings.email as string | null) ?? null,
+          headerText: (originalSettings.headerText as string | null) ?? null,
+          receiptHeading: (originalSettings.receiptHeading as string | null) ?? null,
+          validityLabel: (originalSettings.validityLabel as string) ?? 'MEMBERSHIP VALID THRU',
+          thankYouMessage: (originalSettings.thankYouMessage as string | null) ?? null,
+          receiptPrefix: originalSettings.receiptPrefix as string,
+          receiptFooter: (originalSettings.receiptFooter as string | null) ?? null,
+          gstEnabled: originalSettings.gstEnabled as boolean,
+          pricesIncludeGst: originalSettings.pricesIncludeGst as boolean,
+        },
+      });
+    }
+    if (itemId) {
+      await prisma.catalogueItem
+        .update({ where: { id: itemId }, data: { active: false } })
+        .catch(() => undefined);
+    }
+    await app.close();
+  });
 
-  it('blocks unauthenticated access to every admin endpoint while keeping receipt creation open', async () => {
+  it('blocks unauthenticated access to every admin and billing endpoint', async () => {
     const anon = client(app);
     await anon.get('/api/v1/auth/me').expect(401);
     await anon
@@ -90,14 +123,30 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     await anon.get('/api/v1/catalogue?includeInactive=true').expect(401);
     await anon.get('/api/v1/admin/receipts').expect(401);
     await anon.get('/api/v1/admin/dashboard').expect(401);
+    await anon
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
+      .expect(401);
+    await anon
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberName: 'Front Desk Member',
+        items: [{ catalogueItemId: itemId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        quoteHash: '0'.repeat(64),
+      })
+      .expect(401);
 
-    // Normal receipt user can still quote, preview PDF, and create a receipt.
-    const q = await anon
+    // Authenticated admin can quote, create, and cannot be bypassed for void.
+    const q = await admin
       .post('/api/v1/receipts/quote')
       .set(CSRF)
       .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
       .expect(200);
-    const created = await anon
+    const created = await admin
       .post('/api/v1/receipts')
       .set(CSRF)
       .set('Idempotency-Key', key())
@@ -215,12 +264,12 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     expect(served.headers['content-type']).toBe('image/webp');
 
     // Issue receipt #1 under initial settings + WebP logo.
-    const q1 = await anon
+    const q1 = await admin
       .post('/api/v1/receipts/quote')
       .set(CSRF)
       .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
       .expect(200);
-    const r1 = await anon
+    const r1 = await admin
       .post('/api/v1/receipts')
       .set(CSRF)
       .set('Idempotency-Key', key())
@@ -233,7 +282,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       })
       .expect(201);
 
-    const pdf1 = await anon
+    const pdf1 = await admin
       .get(`/api/v1/receipts/${r1.body.id}/pdf?format=thermal`)
       .buffer(true)
       .parse(binary)
@@ -266,12 +315,12 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     await admin.delete('/api/v1/admin/assets/LOGO').set(CSRF).expect(200);
 
     // Issue receipt #2 under updated settings.
-    const q2 = await anon
+    const q2 = await admin
       .post('/api/v1/receipts/quote')
       .set(CSRF)
       .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
       .expect(200);
-    const r2 = await anon
+    const r2 = await admin
       .post('/api/v1/receipts')
       .set(CSRF)
       .set('Idempotency-Key', key())
@@ -286,7 +335,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .expect(201);
 
     // Receipt #1 keeps its original snapshot; Receipt #2 carries the updated business/design snapshot.
-    const r1Again = await anon.get(`/api/v1/receipts/${r1.body.id}`).expect(200);
+    const r1Again = await admin.get(`/api/v1/receipts/${r1.body.id}`).expect(200);
     expect(r1Again.body.issuer.businessName).toBe('BAR N BOX');
     expect(r1Again.body.issuer.logoUrl).toBe(uploaded.body.url);
     expect(r2.body.issuer.businessName).toBe('BAR N BOX PRO');

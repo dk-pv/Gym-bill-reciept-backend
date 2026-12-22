@@ -219,6 +219,7 @@ export class SettingsController {
 
   /** Business details printed on receipts. 404 until configured. */
   @Get()
+  @Roles('ADMIN', 'STAFF')
   get() {
     return this.getWithAssets();
   }

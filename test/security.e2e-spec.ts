@@ -19,10 +19,21 @@ describe('Security without login (e2e)', () => {
   beforeEach(async () => (app = await createApp()));
   afterEach(() => app.close());
 
-  it('serves the receipt workflow with no login, and protects admin auth endpoints', async () => {
+  it('requires authentication across application routes while keeping health/login protected properly', async () => {
     const api = client(app);
-    await api.get('/api/v1/catalogue').expect(200);
-    await api.get('/api/v1/receipts').expect(200);
+    await api.get('/api/v1/health').expect(200);
+    await api.get('/api/v1/catalogue').expect(401);
+    await api.get('/api/v1/plans').expect(401);
+    await api.get('/api/v1/settings').expect(401);
+    await api.get('/api/v1/receipts').expect(401);
+    await api.get('/api/v1/billing/members?q=ab').expect(401);
+    await api.post('/api/v1/billing/members').set(CSRF).send({ name: 'X' }).expect(401);
+    await api.post('/api/v1/receipts/quote').set(CSRF).send({ items: [] }).expect(401);
+    await api.get('/api/v1/staff/dashboard').expect(401);
+    await api.get('/api/v1/admin/staff').expect(401);
+    await api.get('/api/v1/admin/audit').expect(401);
+    await api.get('/api/v1/admin/receipts').expect(401);
+    await api.get('/api/v1/admin/dashboard').expect(401);
     await api.post('/api/v1/auth/login').set(CSRF).send({}).expect(400);
     await api.post('/api/v1/auth/refresh').set(CSRF).send({}).expect(401);
     await api.get('/api/v1/auth/me').expect(401);
@@ -94,7 +105,7 @@ describe('Security without login (e2e)', () => {
   it('rate-limits each client, but never the health check', async () => {
     const api = client(app);
     for (let i = 0; i < RATE_LIMIT; i++) {
-      await api.get('/api/v1/catalogue').expect(200);
+      await api.get('/api/v1/catalogue').expect(401);
     }
     await api.get('/api/v1/catalogue').expect(429);
     await api.get('/api/v1/health').expect(200);
@@ -102,8 +113,8 @@ describe('Security without login (e2e)', () => {
 
   it('refuses requests addressed to any other host name (DNS rebinding)', async () => {
     const api = client(app);
-    await api.get('/api/v1/receipts').set('Host', 'localhost:4000').expect(200);
-    await api.get('/api/v1/receipts').set('Host', '127.0.0.1').expect(200);
+    await api.get('/api/v1/receipts').set('Host', 'localhost:4000').expect(401);
+    await api.get('/api/v1/receipts').set('Host', '127.0.0.1').expect(401);
     const evil = await api
       .get('/api/v1/receipts')
       .set('Host', 'rebind.evil.example:4000')
@@ -163,7 +174,8 @@ describe('Security without login (e2e)', () => {
   });
 
   it('sends security headers and never lets API responses be cached', async () => {
-    const res = await client(app).get('/api/v1/catalogue').expect(200);
+    const admin = await adminClient(app);
+    const res = await admin.get('/api/v1/catalogue').expect(200);
     expect(res.headers['cache-control']).toBe('no-store');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
     expect(res.headers['x-powered-by']).toBeUndefined();

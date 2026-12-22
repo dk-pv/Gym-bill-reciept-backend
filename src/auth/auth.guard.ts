@@ -24,8 +24,12 @@ export const REFRESH_COOKIE = 'bnb_refresh';
 export interface AuthenticatedAdmin {
   id: string;
   username: string;
+  fullName: string | null;
   email: string | null;
+  mobile: string | null;
   role: AdminRole;
+  active: boolean;
+  lastLoginAt: Date | null;
   sessionId: string;
 }
 
@@ -122,8 +126,12 @@ export class AdminAuthGuard implements CanActivate {
     return {
       id: session.admin.id,
       username: session.admin.username,
+      fullName: session.admin.fullName,
       email: session.admin.email,
+      mobile: session.admin.mobile,
       role: session.admin.role,
+      active: session.admin.active,
+      lastLoginAt: session.admin.lastLoginAt,
       sessionId: session.id,
     };
   }

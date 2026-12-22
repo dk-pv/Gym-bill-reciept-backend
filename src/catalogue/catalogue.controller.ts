@@ -3,6 +3,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  ForbiddenException,
   Get,
   Module,
   NotFoundException,
@@ -12,7 +13,6 @@ import {
   Post,
   Query,
   Req,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiTags, PartialType } from '@nestjs/swagger';
 import {
@@ -67,6 +67,7 @@ export class CatalogueController {
    *  Pass productsOnly=true to return only physical products (excludes membership plans
    *  and unlinked legacy temporary membership rows). */
   @Get()
+  @Roles('ADMIN', 'STAFF')
   async list(
     @Req() req: AuthenticatedRequest,
     @Query('includeInactive') includeInactive?: string,
@@ -78,7 +79,7 @@ export class CatalogueController {
     if (wantInactive) {
       const admin = req.admin ?? (await this.authGuard.resolveAdmin(req));
       if (admin?.role !== 'ADMIN') {
-        throw new UnauthorizedException('Admin authentication required');
+        throw new ForbiddenException('Admin access required');
       }
     }
     const search = q?.trim();

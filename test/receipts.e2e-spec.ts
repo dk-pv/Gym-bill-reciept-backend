@@ -1027,9 +1027,14 @@ describe('Billing (e2e)', () => {
           message: DB_UNREACHABLE,
         });
         for (const path of ['/api/v1/catalogue', '/api/v1/plans']) {
-          const failed = await request(server).get(path).expect(503);
-          expect(failed.body).toEqual({ statusCode: 503, message: DB_UNREACHABLE });
+          await request(server).get(path).expect(401);
         }
+        const failed = await request(server)
+          .post('/api/v1/auth/login')
+          .set(CSRF)
+          .send({ identifier: 'testadmin', password: 'TestPassword123!' })
+          .expect(503);
+        expect(failed.body).toEqual({ statusCode: 503, message: DB_UNREACHABLE });
       } finally {
         await broken.close();
       }
@@ -1069,11 +1074,16 @@ describe('Billing (e2e)', () => {
         // Readable by the web app even without CORS, to tell a stopped server from a refused page.
         expect(health.headers['cross-origin-resource-policy']).toBe('cross-origin');
         for (const path of ['/api/v1/settings', '/api/v1/catalogue', '/api/v1/plans']) {
-          const failed = await request(server).get(path).expect(503);
-          expect(failed.body).toEqual({ statusCode: 503, message: DB_NOT_SET_UP });
+          await request(server).get(path).expect(401);
         }
+        const failed = await request(server)
+          .post('/api/v1/auth/login')
+          .set(CSRF)
+          .send({ identifier: 'testadmin', password: 'TestPassword123!' })
+          .expect(503);
+        expect(failed.body).toEqual({ statusCode: 503, message: DB_NOT_SET_UP });
         expect(logged.mock.calls.map((c) => String(c[0]))).toContain(
-          'GET /api/v1/catalogue failed: database not set up: table gym_billing.catalogue_items is missing (P2021). Apply the migrations.',
+          'POST /api/v1/auth/login failed: database not set up: table gym_billing.admins is missing (P2021). Apply the migrations.',
         );
         // Said once at start too, not only as failing requests.
         await vi.waitFor(() =>

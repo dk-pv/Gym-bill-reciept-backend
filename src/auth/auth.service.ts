@@ -1,5 +1,6 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
+  ForbiddenException,
   Injectable,
   Logger,
   OnModuleInit,
@@ -8,8 +9,10 @@ import {
 import { hash, verify } from '@node-rs/argon2';
 import type { CookieOptions, Response } from 'express';
 import jwt from 'jsonwebtoken';
+import { AuditService } from '../audit/audit.module.js';
 import { AppConfig } from '../config.js';
 import { PrismaService } from '../database/prisma.service.js';
+import type { AdminRole } from '../generated/prisma/enums.js';
 import {
   ACCESS_COOKIE,
   type AccessTokenPayload,
@@ -48,6 +51,7 @@ export class AuthService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: AppConfig,
+    private readonly audit: AuditService,
   ) {}
 
   /**
@@ -96,10 +100,15 @@ export class AuthService implements OnModuleInit {
       admin?.passwordHash ?? DUMMY_PASSWORD_HASH,
       password,
     );
-    if (!admin || !admin.active || !ok) {
-      throw new UnauthorizedException('Invalid username or password');
+    if (!admin || !ok) {
+      throw new UnauthorizedException('Invalid username or password.');
+    }
+    // Only reveal deactivation after password verification so usernames cannot be enumerated.
+    if (!admin.active) {
+      throw new ForbiddenException('Your account has been deactivated.');
     }
 
+    const now = new Date();
     const sessionId = randomUUID();
     const { accessToken, refreshToken, expiresAt } = this.issueTokens(
       admin.id,
@@ -113,16 +122,33 @@ export class AuthService implements OnModuleInit {
         adminId: admin.id,
         refreshTokenHash: sha256(refreshToken),
         expiresAt,
-        lastUsedAt: new Date(),
+        lastUsedAt: now,
       },
     });
+    await this.prisma.adminUser.update({
+      where: { id: admin.id },
+      data: { lastLoginAt: now },
+    });
+    await this.audit.record({
+      actorId: admin.id,
+      actorName: admin.fullName?.trim() || admin.username,
+      actorRole: admin.role,
+      action: 'LOGIN',
+      targetType: 'auth',
+      targetId: admin.id,
+      summary: `${admin.role} "${admin.username}" signed in`,
+    });
     this.setSessionCookies(res, accessToken, refreshToken);
-    this.log.log(`Admin "${admin.username}" signed in`);
+    this.log.log(`${admin.role} "${admin.username}" signed in`);
     return {
       id: admin.id,
       username: admin.username,
+      fullName: admin.fullName ?? admin.username,
       email: admin.email,
+      mobile: admin.mobile,
       role: admin.role,
+      active: admin.active,
+      lastLoginAt: now,
     };
   }
 
@@ -223,8 +249,12 @@ export class AuthService implements OnModuleInit {
     return {
       id: session.admin.id,
       username: session.admin.username,
+      fullName: session.admin.fullName ?? session.admin.username,
       email: session.admin.email,
+      mobile: session.admin.mobile,
       role: session.admin.role,
+      active: session.admin.active,
+      lastLoginAt: session.admin.lastLoginAt,
     };
   }
 
@@ -250,6 +280,15 @@ export class AuthService implements OnModuleInit {
         data: { revokedAt: new Date() },
       });
     }
+    if (admin) {
+      await this.audit.record({
+        actor: admin,
+        action: 'LOGOUT',
+        targetType: 'auth',
+        targetId: admin.id,
+        summary: `${admin.role} "${admin.username}" signed out`,
+      });
+    }
     this.clearSessionCookies(res);
     return { ok: true };
   }
@@ -257,7 +296,7 @@ export class AuthService implements OnModuleInit {
   private issueTokens(
     adminId: string,
     username: string,
-    role: 'ADMIN',
+    role: AdminRole,
     sessionId: string,
   ) {
     const accessPayload: AccessTokenPayload = {

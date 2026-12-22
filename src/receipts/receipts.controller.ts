@@ -15,11 +15,7 @@ import {
   StreamableFile,
 } from '@nestjs/common';
 import { ApiHeader, ApiProduces, ApiQuery, ApiTags } from '@nestjs/swagger';
-import {
-  type AuthenticatedRequest,
-  OptionalAuth,
-  Roles,
-} from '../auth/auth.guard.js';
+import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
 import { ReceiptsService } from './receipts.service.js';
 import { PdfFormat, renderReceiptPdf } from './receipt-pdf.js';
 import { FontsController } from './receipt-fonts.js';
@@ -51,6 +47,7 @@ const IdempotencyHeader = () =>
 
 @ApiTags('receipts')
 @Controller('receipts')
+@Roles('ADMIN', 'STAFF')
 export class ReceiptsController {
   constructor(private readonly receipts: ReceiptsService) {}
 
@@ -63,7 +60,6 @@ export class ReceiptsController {
 
   /** Issues a receipt. Retrying with the same Idempotency-Key returns the same receipt. */
   @Post()
-  @OptionalAuth()
   @IdempotencyHeader()
   create(
     @Body() dto: CreateReceiptDto,
@@ -76,19 +72,19 @@ export class ReceiptsController {
       idempotencyKey(key),
       client,
       undefined,
-      req.admin,
+      req.admin!,
     );
   }
 
-  /** Receipt history, newest first. */
+  /** Receipt history, newest first. ADMIN sees all; STAFF sees only own receipts. */
   @Get()
-  list(@Query() query: ListReceiptsQuery) {
-    return this.receipts.list(query);
+  list(@Query() query: ListReceiptsQuery, @Req() req: AuthenticatedRequest) {
+    return this.receipts.list(query, req.admin);
   }
 
   @Get(':id')
-  get(@Param('id', ParseUUIDPipe) id: string) {
-    return this.receipts.get(id);
+  get(@Param('id', ParseUUIDPipe) id: string, @Req() req: AuthenticatedRequest) {
+    return this.receipts.getForUser(id, req.admin!);
   }
 
   /** The receipt as a PDF, for download, printing or WhatsApp sharing. */
@@ -97,12 +93,13 @@ export class ReceiptsController {
   @ApiQuery({ name: 'format', enum: ['a4', 'thermal'], required: false })
   async pdf(
     @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: AuthenticatedRequest,
     @Query('format') format?: string,
   ) {
     if (format !== undefined && format !== 'a4' && format !== 'thermal') {
       throw new BadRequestException('format must be a4 or thermal');
     }
-    const receipt = await this.receipts.get(id);
+    const receipt = await this.receipts.getForUser(id, req.admin!);
     const pdf = await renderReceiptPdf(
       receipt,
       (format ?? 'thermal') as PdfFormat,
@@ -122,13 +119,13 @@ export class ReceiptsController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: VoidReceiptDto,
     @Ip() client: string,
+    @Req() req: AuthenticatedRequest,
   ) {
-    return this.receipts.void(id, dto.reason, client);
+    return this.receipts.void(id, dto.reason, client, req.admin);
   }
 
   /** Corrects a receipt: voids it (if still issued) and issues its replacement atomically. */
   @Post(':id/reissue')
-  @OptionalAuth()
   @IdempotencyHeader()
   reissue(
     @Param('id', ParseUUIDPipe) id: string,
@@ -145,7 +142,7 @@ export class ReceiptsController {
         originalId: id,
         reason,
       },
-      req.admin,
+      req.admin!,
     );
   }
 }
@@ -176,11 +173,25 @@ export class AdminDashboardController {
   }
 }
 
+@ApiTags('receipts')
+@Controller('staff/dashboard')
+@Roles('ADMIN', 'STAFF')
+export class StaffDashboardController {
+  constructor(private readonly receipts: ReceiptsService) {}
+
+  /** Staff billing dashboard KPIs and recent receipts scoped to the logged-in user. */
+  @Get()
+  summary(@Req() req: AuthenticatedRequest) {
+    return this.receipts.dashboard(req.admin!.id);
+  }
+}
+
 @Module({
   controllers: [
     ReceiptsController,
     AdminReceiptsController,
     AdminDashboardController,
+    StaffDashboardController,
     FontsController,
   ],
   providers: [ReceiptsService],

@@ -62,6 +62,38 @@ export async function adminClient(app: NestExpressApplication) {
   return agent;
 }
 
+/** Ensures a STAFF account exists and returns an authenticated supertest agent. */
+export async function staffClient(
+  app: NestExpressApplication,
+  username = 'teststaff',
+  password = 'TestStaffPassword123!',
+  fullName = 'Test Staff',
+) {
+  const prisma = app.get(PrismaService);
+  const auth = app.get(AuthService);
+  const passwordHash = await auth.hashPassword(password);
+  const user = await prisma.adminUser.upsert({
+    where: { username },
+    create: {
+      username,
+      fullName,
+      passwordHash,
+      role: 'STAFF',
+      active: true,
+    },
+    update: { fullName, passwordHash, role: 'STAFF', active: true },
+  });
+  const agent = request.agent(app.getHttpServer());
+  const res = await agent
+    .post('/api/v1/auth/login')
+    .set(CSRF)
+    .send({ identifier: username, password });
+  if (res.status !== 200) {
+    throw new Error(`Test staff login failed (${res.status}): ${JSON.stringify(res.body)}`);
+  }
+  return Object.assign(agent, { user });
+}
+
 /** Supertest parser that collects a binary body (PDFs, images) as a Buffer. */
 export const binary = (
   res: request.Response,

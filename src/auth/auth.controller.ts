@@ -57,9 +57,19 @@ export class AuthController {
   }
 
   @Get('me')
-  @Roles('ADMIN')
+  @Roles('ADMIN', 'STAFF')
   me(@Req() req: AuthenticatedRequest) {
-    const { id, username, email, role } = req.admin!;
-    return { id, username, email, role };
+    const { id, username, fullName, email, mobile, role, active, lastLoginAt } =
+      req.admin!;
+    return {
+      id,
+      username,
+      fullName: fullName ?? username,
+      email,
+      mobile,
+      role,
+      active,
+      lastLoginAt,
+    };
   }
 }

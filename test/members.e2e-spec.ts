@@ -1,15 +1,27 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { PrismaService } from '../src/database/prisma.service.js';
-import { adminClient, binary, client, createApp, CSRF, key } from './helpers.js';
+import {
+  adminClient,
+  binary,
+  client,
+  createApp,
+  CSRF,
+  key,
+  staffClient,
+} from './helpers.js';
 
 describe('Membership plans, configurable Member IDs & Member management (e2e)', () => {
   let app: NestExpressApplication;
   let prisma: PrismaService;
+  let originalSettings: Record<string, unknown> | null = null;
   let admin: Awaited<ReturnType<typeof adminClient>>;
 
   beforeAll(async () => {
     app = await createApp();
     prisma = app.get(PrismaService);
+    originalSettings = (await prisma.gymSettings.findUnique({
+      where: { id: 1 },
+    })) as unknown as Record<string, unknown> | null;
     admin = await adminClient(app);
 
     await admin
@@ -33,16 +45,30 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
   });
 
   afterAll(async () => {
-    await admin
-      .put('/api/v1/settings/member-id')
-      .set(CSRF)
-      .send({
-        memberIdPrefix: 'BNB',
-        memberIdSeparator: '-',
-        memberIdDigits: 4,
-        memberIdStartNumber: 1,
-        memberIdYearMode: 'NONE',
+    if (originalSettings) {
+      await prisma.gymSettings.update({
+        where: { id: 1 },
+        data: {
+          businessName: originalSettings.businessName as string,
+          address: originalSettings.address as string,
+          phone: (originalSettings.phone as string | null) ?? null,
+          receiptPrefix: originalSettings.receiptPrefix as string,
+          receiptFooter: (originalSettings.receiptFooter as string | null) ?? null,
+          gstEnabled: originalSettings.gstEnabled as boolean,
+          pricesIncludeGst: originalSettings.pricesIncludeGst as boolean,
+          memberIdPrefix: originalSettings.memberIdPrefix as string,
+          memberIdSeparator: originalSettings.memberIdSeparator as string,
+          memberIdDigits: originalSettings.memberIdDigits as number,
+          memberIdStartNumber: originalSettings.memberIdStartNumber as number,
+        },
       });
+    }
+    await prisma.catalogueItem.updateMany({
+      where: {
+        name: { in: ['Water Bottle E2E', 'Gym Cap E2E', 'Gym T-shirt E2E'] },
+      },
+      data: { active: false },
+    });
     await app.close();
   });
 
@@ -54,7 +80,8 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     await anon.get('/api/v1/plans?includeInactive=true').expect(401);
     await anon.get('/api/v1/settings/member-id/preview').expect(401);
 
-    const publicPlans = await anon.get('/api/v1/plans').expect(200);
+    await anon.get('/api/v1/plans').expect(401);
+    const publicPlans = await admin.get('/api/v1/plans').expect(200);
     const names = (publicPlans.body as Array<{ name: string; price: string; pricingType: string }>).map(
       (p) => ({ name: p.name, price: Number(p.price), pricingType: p.pricingType }),
     );
@@ -456,7 +483,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
   });
 
   it('supports Staff & Admin billing member creation/search and all combined receipt combinations', async () => {
-    const staff = client(app);
+    const staff = await staffClient(app, 'billingstaff', 'StaffPass123!', 'Billing Staff');
     const plansRes = await staff.get('/api/v1/plans').expect(200);
     const allPlans = plansRes.body as Array<{
       id: string;
@@ -494,7 +521,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       .patch(`/api/v1/catalogue/${bottle.id}`)
       .set(CSRF)
       .send({ price: '1' })
-      .expect(401);
+      .expect(403);
 
     // Reset Member ID format explicitly so this test stays independent of earlier test configs.
     await admin
@@ -644,7 +671,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     );
 
     const issueWith = async (
-      agent: ReturnType<typeof client>,
+      agent: Awaited<ReturnType<typeof adminClient>>,
       items: Array<{ catalogueItemId: string; quantity: number; unitPrice?: string }>,
       extra: Record<string, unknown> = {},
     ) => {
@@ -682,7 +709,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     ]);
     expect(walkInProducts.memberName).toBe('Walk-in');
     expect(walkInProducts.total).toBe('1300');
-    expect(walkInProducts.createdByUsername).toBeNull();
+    expect(walkInProducts.createdByUsername).toBe('billingstaff');
 
     // 2. Membership-only receipt (Staff, linked member) activates plan and records history once.
     const memOnly = await issueWith(
@@ -784,7 +811,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
   });
 
   it('stores and validates international phone numbers, edits safely, and prevents duplicates across formats', async () => {
-    const staff = client(app);
+    const staff = await staffClient(app, 'intlstaff', 'StaffPass123!', 'Intl Staff');
     const monthly = (await staff.get('/api/v1/plans').expect(200)).body.find(
       (p: { planCode: string }) => p.planCode === 'MONTHLY',
     ) as { id: string; catalogueItemId: string };

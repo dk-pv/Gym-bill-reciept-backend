@@ -13,6 +13,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
 } from '@nestjs/common';
 import { ApiTags, PartialType } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
@@ -31,7 +32,12 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
-import { Roles } from '../auth/auth.guard.js';
+import { AuditService } from '../audit/audit.module.js';
+import {
+  type AuthenticatedAdmin,
+  type AuthenticatedRequest,
+  Roles,
+} from '../auth/auth.guard.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import {
@@ -174,7 +180,10 @@ const BILLING_MEMBER_SELECT = {
 
 @Injectable()
 export class MembersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
 
   async list(query: ListMembersQuery) {
     const q = query.q?.trim();
@@ -763,7 +772,10 @@ export class MembersService {
   }
 
   /** Creates a new member directly from Receipt Maker using configured atomic Member ID generation. */
-  async createForBilling(dto: BillingCreateMemberDto) {
+  async createForBilling(
+    dto: BillingCreateMemberDto,
+    actor?: AuthenticatedAdmin,
+  ) {
     const name = dto.name.trim();
     const mobile = dto.mobile ? normalizeInternationalPhone(dto.mobile) : null;
     try {
@@ -795,7 +807,7 @@ export class MembersService {
           };
           const memberCode = await allocateMemberId(tx, fmt);
 
-          return tx.member.create({
+          const member = await tx.member.create({
             data: {
               memberCode,
               name,
@@ -809,6 +821,19 @@ export class MembersService {
             },
             select: BILLING_MEMBER_SELECT,
           });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'MEMBER_CREATED',
+                targetType: 'member',
+                targetId: member.id,
+                summary: `Created member ${member.memberCode} (${member.name})`,
+              },
+              tx,
+            );
+          }
+          return member;
         },
         { maxWait: 10_000, timeout: 15_000 },
       );
@@ -879,6 +904,7 @@ export class MembersController {
 
 @ApiTags('members')
 @Controller('billing/members')
+@Roles('ADMIN', 'STAFF')
 export class BillingMembersController {
   constructor(private readonly members: MembersService) {}
 
@@ -890,8 +916,11 @@ export class BillingMembersController {
 
   @Post()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  create(@Body() dto: BillingCreateMemberDto) {
-    return this.members.createForBilling(dto);
+  create(
+    @Body() dto: BillingCreateMemberDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.members.createForBilling(dto, req.admin);
   }
 }
 

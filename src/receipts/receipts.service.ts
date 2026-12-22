@@ -1,4 +1,5 @@
 import {
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
@@ -6,6 +7,7 @@ import {
   BadRequestException,
   Logger,
 } from '@nestjs/common';
+import { AuditService } from '../audit/audit.module.js';
 import { Prisma } from '../generated/prisma/client.js';
 import type { GymSettings } from '../generated/prisma/client.js';
 import type { AuthenticatedAdmin } from '../auth/auth.guard.js';
@@ -126,6 +128,7 @@ export class ReceiptsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    private readonly audit: AuditService,
   ) {}
 
   /**
@@ -248,7 +251,7 @@ export class ReceiptsService {
             }
           }
 
-          if (reissue) await this.voidForReissue(tx, reissue);
+          if (reissue) await this.voidForReissue(tx, reissue, admin);
 
           // Taken last, so the counter row stays locked for as short a time as possible.
           // A rollback also rolls the counter back: numbering stays gapless.
@@ -304,6 +307,8 @@ export class ReceiptsService {
               reissuedFromId: reissue?.originalId,
               createdByAdminId: admin?.id ?? null,
               createdByUsername: admin?.username ?? null,
+              createdByName: admin?.fullName?.trim() || admin?.username || null,
+              createdByRole: admin?.role ?? null,
               items: {
                 create: lines.map(({ item, quantity, unitPrice }, i) => ({
                   lineNo: i + 1,
@@ -371,6 +376,21 @@ export class ReceiptsService {
             }
           }
 
+          if (admin) {
+            await this.audit.record(
+              {
+                actor: admin,
+                action: reissue ? 'RECEIPT_REISSUED' : 'RECEIPT_CREATED',
+                targetType: 'receipt',
+                targetId: created.id,
+                summary: reissue
+                  ? `Reissued receipt ${created.receiptNumber}`
+                  : `Created receipt ${created.receiptNumber} (${calc.total.toString()})`,
+              },
+              tx,
+            );
+          }
+
           return created;
         },
         { maxWait: 10_000, timeout: 20_000 },
@@ -397,6 +417,7 @@ export class ReceiptsService {
     id: string,
     reason: string,
     client: string,
+    actor?: AuthenticatedAdmin,
   ): Promise<ReceiptDetail> {
     const count = await this.prisma.$transaction(
       async (tx) => {
@@ -408,6 +429,18 @@ export class ReceiptsService {
             voidReason: reason,
           },
         });
+        if (count > 0 && actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'RECEIPT_VOIDED',
+              targetType: 'receipt',
+              targetId: id,
+              summary: `Voided receipt (${reason.slice(0, 120)})`,
+            },
+            tx,
+          );
+        }
         return count;
       },
       { maxWait: 10_000, timeout: 20_000 },
@@ -418,6 +451,14 @@ export class ReceiptsService {
     }
     this.log.log(`Receipt ${id} voided (client ${client})`);
     return this.get(id);
+  }
+
+  async getForUser(id: string, user: AuthenticatedAdmin) {
+    const receipt = await this.get(id);
+    if (user.role === 'STAFF' && receipt.createdByAdminId !== user.id) {
+      throw new ForbiddenException('You can only access receipts you created.');
+    }
+    return receipt;
   }
 
   async get(id: string) {
@@ -478,9 +519,10 @@ export class ReceiptsService {
     return this.storage.toPdfDrawable(raw, asset.contentType);
   }
 
-  async list(query: ListReceiptsQuery) {
+  async list(query: ListReceiptsQuery, viewer?: AuthenticatedAdmin) {
     const q = query.q?.trim();
     const where: Prisma.ReceiptWhereInput = {
+      ...(viewer?.role === 'STAFF' ? { createdByAdminId: viewer.id } : {}),
       status: query.status,
       paymentMethod: query.paymentMethod,
       issuedAt: {
@@ -526,6 +568,8 @@ export class ReceiptsService {
                 paymentMethod: true,
                 createdByAdminId: true,
                 createdByUsername: true,
+                createdByName: true,
+                createdByRole: true,
                 reissuedFrom: { select: { id: true, receiptNumber: true } },
                 reissuedAs: { select: { id: true, receiptNumber: true } },
               },
@@ -541,7 +585,7 @@ export class ReceiptsService {
     };
   }
 
-  async dashboard() {
+  async dashboard(scopedUserId?: string) {
     const now = new Date();
     const today = istDate(now);
     const todayStart = istDayStart(today);
@@ -549,10 +593,12 @@ export class ReceiptsService {
     const monthStart = istDayStart(`${today.slice(0, 7)}-01`);
     const todayDate = new Date(`${today}T00:00:00.000Z`);
     const soonDate = new Date(todayDate.getTime() + 7 * 86_400_000);
+    const receiptScope = scopedUserId ? { createdByAdminId: scopedUserId } : {};
 
     return this.prisma.withRetry(async () => {
       const todayAgg = await this.prisma.receipt.aggregate({
         where: {
+          ...receiptScope,
           status: 'ISSUED',
           issuedAt: { gte: todayStart, lt: tomorrowStart },
         },
@@ -561,27 +607,17 @@ export class ReceiptsService {
       });
       const monthAgg = await this.prisma.receipt.aggregate({
         where: {
+          ...receiptScope,
           status: 'ISSUED',
           issuedAt: { gte: monthStart, lt: tomorrowStart },
         },
         _count: true,
         _sum: { total: true },
       });
-      const totalMembers = await this.prisma.member.count({
-        where: { status: { not: 'ARCHIVED' } },
-      });
-      const activeMembers = await this.prisma.member.count({
-        where: { status: 'ACTIVE' },
-      });
-      const expiringSoon = await this.prisma.member.count({
-        where: {
-          status: 'ACTIVE',
-          membershipExpiryDate: { gte: todayDate, lte: soonDate },
-        },
-      });
       const recentReceipts = await this.prisma.receipt.findMany({
+        where: receiptScope,
         orderBy: { issuedAt: 'desc' },
-        take: 5,
+        take: scopedUserId ? 20 : 5,
         select: {
           id: true,
           receiptNumber: true,
@@ -597,8 +633,35 @@ export class ReceiptsService {
           paymentMethod: true,
           createdByAdminId: true,
           createdByUsername: true,
+          createdByName: true,
+          createdByRole: true,
           reissuedFrom: { select: { id: true, receiptNumber: true } },
           reissuedAs: { select: { id: true, receiptNumber: true } },
+        },
+      });
+      if (scopedUserId) {
+        return {
+          today: {
+            receiptCount: todayAgg._count,
+            totalAmount: (todayAgg._sum.total ?? new Decimal(0)).toString(),
+          },
+          month: {
+            receiptCount: monthAgg._count,
+            totalAmount: (monthAgg._sum.total ?? new Decimal(0)).toString(),
+          },
+          recentReceipts,
+        };
+      }
+      const totalMembers = await this.prisma.member.count({
+        where: { status: { not: 'ARCHIVED' } },
+      });
+      const activeMembers = await this.prisma.member.count({
+        where: { status: 'ACTIVE' },
+      });
+      const expiringSoon = await this.prisma.member.count({
+        where: {
+          status: 'ACTIVE',
+          membershipExpiryDate: { gte: todayDate, lte: soonDate },
         },
       });
       return {
@@ -842,12 +905,16 @@ export class ReceiptsService {
   private async voidForReissue(
     tx: Prisma.TransactionClient,
     { originalId, reason }: { originalId: string; reason: string },
+    actor?: AuthenticatedAdmin,
   ) {
     const original = await tx.receipt.findUnique({
       where: { id: originalId },
-      select: { id: true },
+      select: { id: true, createdByAdminId: true },
     });
     if (!original) throw new NotFoundException('Receipt to reissue not found');
+    if (actor?.role === 'STAFF' && original.createdByAdminId !== actor.id) {
+      throw new ForbiddenException('You can only reissue receipts you created.');
+    }
     // Already void (voided earlier, or by a concurrent reissue) is fine: the unique
     // reissued_from_id then decides whether a replacement already exists.
     const { count: _voided } = await tx.receipt.updateMany({
