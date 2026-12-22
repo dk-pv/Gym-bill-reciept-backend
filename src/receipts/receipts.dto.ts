@@ -39,12 +39,24 @@ const MONEY_MESSAGE = {
 export class ReceiptLineDto {
   @IsUUID() catalogueItemId: string;
   @IsInt() @Min(1) @Max(1000) quantity: number;
-  /** Accepted only for VARIABLE-priced membership plans; fixed item prices always come from the database. */
+  /** Rejected on server; prices always come from database configuration. */
   @IsOptional()
   @Matches(/^\d+(\.\d{1,2})?$/, {
     message: 'unitPrice must be an amount like "3500" or "3500.00"',
   })
   unitPrice?: string;
+  /** Required for Personal Training (VARIABLE-priced plans): number of sections. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  ptSections?: number;
+  /** Required for Personal Training (VARIABLE-priced plans): duration in months (1-12). */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  ptDurationMonths?: number;
 }
 
 /** Fixed prices and totals are always computed on the server from database records. */

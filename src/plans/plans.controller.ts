@@ -100,6 +100,9 @@ export class PlansService {
     if (dto.pricingType === PricingType.FIXED && Number(dto.price) <= 0) {
       throw new BadRequestException('Fixed plans require a price above 0');
     }
+    if (dto.pricingType === PricingType.VARIABLE && Number(dto.price) <= 0) {
+      throw new BadRequestException('Price per section must be greater than 0');
+    }
     const active = dto.active ?? true;
     try {
       return await this.prisma.$transaction(
@@ -158,6 +161,13 @@ export class PlansService {
     const price = dto.price ?? existing.price.toString();
     if (pricingType === PricingType.FIXED && Number(price) <= 0) {
       throw new BadRequestException('Fixed plans require a price above 0');
+    }
+    if (
+      pricingType === PricingType.VARIABLE &&
+      dto.price !== undefined &&
+      Number(price) <= 0
+    ) {
+      throw new BadRequestException('Price per section must be greater than 0');
     }
 
     const nextName = dto.name !== undefined ? dto.name.trim() : existing.name;

@@ -330,6 +330,33 @@ describe('receipt PDF layout', () => {
     expect(hiddenLines).toContain('TOTAL');
   });
 
+  it('prints Personal Training section, duration, rate, and total breakdown cleanly', () => {
+    const pages = layoutReceipt(
+      receipt({
+        items: [
+          {
+            ...item(1, 'Personal Training', '6500', 1),
+            ptSections: 10,
+            ptDurationMonths: 2,
+            ptRatePerSection: D('650'),
+          },
+        ],
+        subtotal: D('6500'),
+        taxableAmount: D('6500'),
+        total: D('6500'),
+      }),
+      'thermal',
+    );
+    expect(pages).toHaveLength(1);
+    expectClean(pages);
+    const lines = texts(pages[0]).map((t) => t.text);
+    expect(lines).toContain('PERSONAL TRAINING');
+    expect(lines).toContain('Sections: 10');
+    expect(lines).toContain('Duration: 2 Months');
+    expect(lines).toContain('Rate per Section: ₹650');
+    expect(lines).toContain('Total: ₹6,500');
+  });
+
   it('defaults omitted paper width to 100 mm and lays out 80 mm, 100 mm, and 120 mm cleanly', async () => {
     const mm = 72 / 25.4;
     const defaulted = layoutReceipt(receipt({ paperWidthMm: undefined }), 'thermal');

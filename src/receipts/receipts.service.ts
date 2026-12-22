@@ -21,6 +21,7 @@ import { normalizeInternationalPhone } from '../common/phone.js';
 import { calculateReceipt } from './calculator.js';
 import { StorageService } from '../storage/storage.service.js';
 import {
+  addDurationYmd,
   financialYear,
   formatReceiptNumber,
   istDate,
@@ -160,6 +161,9 @@ export class ReceiptsService {
         sacCode: lines[i].item.sacCode,
         unitPrice: lines[i].unitPrice,
         quantity: lines[i].quantity,
+        ptSections: lines[i].ptSections,
+        ptDurationMonths: lines[i].ptDurationMonths,
+        ptRatePerSection: lines[i].ptRatePerSection,
         ...l,
       })),
       gstApplied: settings.gstEnabled,
@@ -237,12 +241,19 @@ export class ReceiptsService {
             id: string;
             name: string;
             planCode: string;
+            pricingType: string;
             archivedAt: Date | null;
           } | null = null;
           if (dto.membershipPlanId) {
             linkedPlan = await tx.membershipPlan.findUnique({
               where: { id: dto.membershipPlanId },
-              select: { id: true, name: true, planCode: true, archivedAt: true },
+              select: {
+                id: true,
+                name: true,
+                planCode: true,
+                pricingType: true,
+                archivedAt: true,
+              },
             });
             if (!linkedPlan || linkedPlan.archivedAt) {
               throw new BadRequestException(
@@ -256,6 +267,38 @@ export class ReceiptsService {
           // Taken last, so the counter row stays locked for as short a time as possible.
           // A rollback also rolls the counter back: numbering stays gapless.
           const issuedAt = new Date();
+          const todayYmd = istDate(issuedAt);
+          // Only FIXED membership plans set or extend gym membership validity.
+          // Personal Training duration is informational only.
+          const computedExpiries = lines.flatMap((line) => {
+            if (
+              line.item.membershipPlan &&
+              line.item.membershipPlan.pricingType === 'FIXED'
+            ) {
+              return [
+                addDurationYmd(
+                  todayYmd,
+                  line.item.membershipPlan.durationValue,
+                  line.item.membershipPlan.durationUnit,
+                ),
+              ];
+            }
+            return [];
+          });
+          const latestExpiry = computedExpiries.length
+            ? computedExpiries.reduce((max, cur) => (cur > max ? cur : max))
+            : null;
+          const membershipStart = latestExpiry
+            ? new Date(todayYmd)
+            : dto.membershipStart
+              ? new Date(dto.membershipStart)
+              : null;
+          const membershipEnd = latestExpiry
+            ? new Date(latestExpiry)
+            : dto.membershipEnd
+              ? new Date(dto.membershipEnd)
+              : null;
+
           const fy = financialYear(issuedAt);
           const [{ last_number }] = await tx.$queryRaw<
             { last_number: number }[]
@@ -284,12 +327,8 @@ export class ReceiptsService {
                 ? normalizeInternationalPhone(dto.memberPhone)
                 : dto.memberPhone,
               membershipType: dto.membershipType,
-              membershipStart: dto.membershipStart
-                ? new Date(dto.membershipStart)
-                : null,
-              membershipEnd: dto.membershipEnd
-                ? new Date(dto.membershipEnd)
-                : null,
+              membershipStart,
+              membershipEnd,
               subtotal: calc.subtotal,
               discount: calc.discount,
               taxableAmount: calc.taxableAmount,
@@ -310,15 +349,30 @@ export class ReceiptsService {
               createdByName: admin?.fullName?.trim() || admin?.username || null,
               createdByRole: admin?.role ?? null,
               items: {
-                create: lines.map(({ item, quantity, unitPrice }, i) => ({
-                  lineNo: i + 1,
-                  catalogueItemId: item.id,
-                  name: item.name,
-                  sacCode: item.sacCode,
-                  unitPrice,
-                  quantity,
-                  ...calc.lines[i],
-                })),
+                create: lines.map(
+                  (
+                    {
+                      item,
+                      quantity,
+                      unitPrice,
+                      ptSections,
+                      ptDurationMonths,
+                      ptRatePerSection,
+                    },
+                    i,
+                  ) => ({
+                    lineNo: i + 1,
+                    catalogueItemId: item.id,
+                    name: item.name,
+                    sacCode: item.sacCode,
+                    unitPrice,
+                    quantity,
+                    ptSections,
+                    ptDurationMonths,
+                    ptRatePerSection,
+                    ...calc.lines[i],
+                  }),
+                ),
               },
             },
             ...DETAIL,
@@ -349,30 +403,33 @@ export class ReceiptsService {
               });
             }
             if (!reissue && hasMembership) {
-              await tx.member.update({
-                where: { id: linkedMember.id },
-                data: {
-                  ...(linkedPlan
-                    ? {
-                        membershipPlanId: linkedPlan.id,
-                        membershipPlanName: linkedPlan.name,
-                      }
-                    : {}),
-                  ...(created.membershipStart
-                    ? { membershipStartDate: created.membershipStart }
-                    : {}),
-                  ...(created.membershipEnd
-                    ? {
-                        membershipExpiryDate: created.membershipEnd,
-                        status:
-                          created.membershipEnd.toISOString().slice(0, 10) <
-                          istDate(issuedAt)
-                            ? 'EXPIRED'
-                            : 'ACTIVE',
-                      }
-                    : {}),
-                },
-              });
+              const memberPatch: Prisma.MemberUncheckedUpdateInput = {
+                ...(linkedPlan && linkedPlan.pricingType === 'FIXED'
+                  ? {
+                      membershipPlanId: linkedPlan.id,
+                      membershipPlanName: linkedPlan.name,
+                    }
+                  : {}),
+                ...(created.membershipStart
+                  ? { membershipStartDate: created.membershipStart }
+                  : {}),
+                ...(created.membershipEnd
+                  ? {
+                      membershipExpiryDate: created.membershipEnd,
+                      status:
+                        created.membershipEnd.toISOString().slice(0, 10) <
+                        istDate(issuedAt)
+                          ? 'EXPIRED'
+                          : 'ACTIVE',
+                    }
+                  : {}),
+              };
+              if (Object.keys(memberPatch).length > 0) {
+                await tx.member.update({
+                  where: { id: linkedMember.id },
+                  data: memberPatch,
+                });
+              }
             }
           }
 
@@ -740,7 +797,13 @@ export class ReceiptsService {
       where: { id: { in: ids } },
       include: {
         membershipPlan: {
-          select: { id: true, pricingType: true, archivedAt: true },
+          select: {
+            id: true,
+            pricingType: true,
+            durationValue: true,
+            durationUnit: true,
+            archivedAt: true,
+          },
         },
       },
     });
@@ -763,31 +826,62 @@ export class ReceiptsService {
             : `Quantity for "${item.name}" must be 1.`,
         );
       }
-      let unitPrice: Decimal;
       if (isVariable) {
-        unitPrice =
-          line.unitPrice !== undefined
-            ? new Decimal(line.unitPrice)
-            : new Decimal(item.price);
-        if (unitPrice.lte(0)) {
+        if (line.unitPrice !== undefined) {
           throw new BadRequestException(
-            item.name.toLowerCase().includes('personal training')
-              ? 'Enter the Personal Training fee.'
-              : `Enter the ${item.name} fee.`,
+            isPersonalTraining
+              ? 'Personal Training rate is set by Admin and cannot be modified.'
+              : `Rate for "${item.name}" is set by Admin and cannot be modified.`,
           );
         }
-      } else {
-        if (
-          line.unitPrice !== undefined &&
-          !new Decimal(line.unitPrice).eq(item.price)
-        ) {
+        const ratePerSection = new Decimal(item.price);
+        if (ratePerSection.lte(0)) {
           throw new BadRequestException(
-            `Price for "${item.name}" is fixed by the catalogue`,
+            isPersonalTraining
+              ? 'Personal Training rate is not configured.'
+              : `${item.name} rate is not configured.`,
           );
         }
-        unitPrice = new Decimal(item.price);
+        if (line.ptSections === undefined) {
+          throw new BadRequestException('Select number of sections.');
+        }
+        if (line.ptDurationMonths === undefined) {
+          throw new BadRequestException('Select duration (1–12 months).');
+        }
+        const unitPrice = ratePerSection.mul(line.ptSections);
+        return {
+          item,
+          quantity: 1,
+          unitPrice,
+          ptSections: line.ptSections,
+          ptDurationMonths: line.ptDurationMonths,
+          ptRatePerSection: ratePerSection,
+        };
       }
-      return { item, quantity: line.quantity, unitPrice };
+      if (
+        line.ptSections !== undefined ||
+        line.ptDurationMonths !== undefined
+      ) {
+        throw new BadRequestException(
+          'Sections and duration are only valid for Personal Training.',
+        );
+      }
+      if (
+        line.unitPrice !== undefined &&
+        !new Decimal(line.unitPrice).eq(item.price)
+      ) {
+        throw new BadRequestException(
+          `Price for "${item.name}" is fixed by the catalogue`,
+        );
+      }
+      return {
+        item,
+        quantity: line.quantity,
+        unitPrice: new Decimal(item.price),
+        ptSections: null as number | null,
+        ptDurationMonths: null as number | null,
+        ptRatePerSection: null as Decimal | null,
+      };
     });
   }
 

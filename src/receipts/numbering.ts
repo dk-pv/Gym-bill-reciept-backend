@@ -26,3 +26,28 @@ export const formatReceiptNumber = (
   fy: string,
   sequence: number,
 ) => `${prefix}/${fy}/${String(sequence).padStart(5, '0')}`;
+
+/** Adds a plan duration to an India calendar date ("YYYY-MM-DD"). */
+export function addDurationYmd(
+  startYmd: string,
+  value: number,
+  unit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS',
+): string {
+  const [y, m, d] = startYmd.split('-').map(Number);
+  if (unit === 'DAYS') {
+    return new Date(Date.UTC(y, m - 1, d + value)).toISOString().slice(0, 10);
+  }
+  if (unit === 'WEEKS') {
+    return new Date(Date.UTC(y, m - 1, d + value * 7))
+      .toISOString()
+      .slice(0, 10);
+  }
+  const months = unit === 'YEARS' ? value * 12 : value;
+  const rawMonth = m - 1 + months;
+  const targetYear = y + Math.floor(rawMonth / 12);
+  const targetMonth = ((rawMonth % 12) + 12) % 12;
+  const maxDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(targetYear, targetMonth, Math.min(d, maxDay)))
+    .toISOString()
+    .slice(0, 10);
+}

@@ -115,6 +115,15 @@ const IST_TIME = new Intl.DateTimeFormat('en-IN', {
 export const money = (d: Decimal) => `₹${INR.format(Number(d.toFixed(2)))}`;
 /** Item prices as on the reference receipt: ₹20000 and ₹350, with paise only when there are some. */
 export const itemMoney = (d: Decimal) => (d.isInteger() ? `₹${d.toFixed(0)}` : money(d));
+const PT_INR_INT = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 0 });
+const PT_INR_DEC = new Intl.NumberFormat('en-IN', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const ptMoney = (d: Decimal) =>
+  d.isInteger()
+    ? `₹${PT_INR_INT.format(Number(d.toFixed(0)))}`
+    : `₹${PT_INR_DEC.format(Number(d.toFixed(2)))}`;
 /** A calendar date column (stored as UTC midnight) as DD/MM/YYYY. */
 const day = (d: Date) =>
   d.toISOString().slice(0, 10).split('-').reverse().join('/');
@@ -393,11 +402,27 @@ function receiptBlocks(
       itemLabel(item.name, item.quantity, itemMoney(item.unitPrice)),
       itemMoney(item.amount),
     );
-    b.push(
-      r.gstApplied
-        ? k.stack([row, k.text(`GST ${item.gstRate.toString()}%`, 'left', 0.9)])
-        : row,
-    );
+    const sublines: Block[] = [];
+    if (item.ptSections && item.ptDurationMonths && item.ptRatePerSection) {
+      sublines.push(
+        k.text(`Sections: ${item.ptSections}`, 'left', 0.9),
+        k.text(
+          `Duration: ${item.ptDurationMonths} ${item.ptDurationMonths === 1 ? 'Month' : 'Months'}`,
+          'left',
+          0.9,
+        ),
+        k.text(
+          `Rate per Section: ${ptMoney(item.ptRatePerSection)}`,
+          'left',
+          0.9,
+        ),
+        k.text(`Total: ${ptMoney(item.amount)}`, 'left', 0.9),
+      );
+    }
+    if (r.gstApplied) {
+      sublines.push(k.text(`GST ${item.gstRate.toString()}%`, 'left', 0.9));
+    }
+    b.push(sublines.length ? k.stack([row, ...sublines]) : row);
   }
   b.push(k.rule());
   // The totals and the payment rows are each kept on one A4 page.

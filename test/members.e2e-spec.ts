@@ -301,7 +301,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     expect(restored.body.status).toBe('ACTIVE');
   });
 
-  it('links receipts to existing members without duplicates, supports VARIABLE fees, and retains historical prices after plan edits', async () => {
+  it('links receipts to existing members without duplicates, enforces section-based PT pricing, auto-calculates validity dates, and retains historical prices after plan edits', async () => {
     const plansRes = await admin.get('/api/v1/plans').expect(200);
     const monthly = plansRes.body.find(
       (p: { planCode: string }) => p.planCode === 'MONTHLY',
@@ -330,69 +330,264 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       })
       .expect(400);
 
-    // Variable plan rejects 0 / missing price > 0
+    // PT rate not yet configured -> 400
     await admin
       .post('/api/v1/receipts/quote')
       .set(CSRF)
       .send({
-        items: [{ catalogueItemId: pt.catalogueItemId, quantity: 1 }],
+        items: [
+          {
+            catalogueItemId: pt.catalogueItemId,
+            quantity: 1,
+            ptSections: 4,
+            ptDurationMonths: 3,
+          },
+        ],
       })
       .expect(400);
 
-    // Variable Personal Training + Fixed Monthly together
-    const q1 = await admin
-      .post('/api/v1/receipts/quote')
-      .set(CSRF)
-      .send({
-        items: [
-          { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
-          { catalogueItemId: pt.catalogueItemId, quantity: 1, unitPrice: '5500' },
-        ],
-      })
-      .expect(200);
-    expect(Number(q1.body.total)).toBe(9500);
-
-    const issued = await admin
-      .post('/api/v1/receipts')
-      .set(CSRF)
-      .set('Idempotency-Key', key())
-      .send({
-        memberId,
-        membershipPlanId: monthly.id,
-        memberName: memberRes.body.name,
-        memberCode: memberRes.body.memberCode,
-        memberPhone: memberRes.body.mobile,
-        membershipType: monthly.name,
-        membershipStart: '2026-12-19',
-        membershipEnd: '2027-01-19',
-        items: [
-          { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
-          { catalogueItemId: pt.catalogueItemId, quantity: 1, unitPrice: '5500' },
-        ],
-        paymentMethod: 'CASH',
-        quoteHash: q1.body.quoteHash,
-      })
-      .expect(201);
-
-    expect(issued.body.memberId).toBe(memberId);
-    expect(issued.body.membershipPlanId).toBe(monthly.id);
-    expect(issued.body.paperWidthMm).toBe(100);
-
-    // Existing member record preserved without duplication; receipt & history added
-    expect(await prisma.member.count()).toBe(beforeCount);
-    const detail = await admin.get(`/api/v1/members/${memberId}`).expect(200);
-    expect(detail.body.membershipPlanId).toBe(monthly.id);
-    expect(detail.body.receipts).toHaveLength(1);
-    expect(detail.body.history).toHaveLength(1);
-    expect(detail.body.history[0].receiptId).toBe(issued.body.id);
-
-    // Change Monthly price 4000 -> 4500; old receipt keeps 4000, new quotes use 4500
+    // Admin configures PT price per section = ₹650
     await admin
-      .patch(`/api/v1/plans/${monthly.id}`)
+      .patch(`/api/v1/plans/${pt.id}`)
       .set(CSRF)
-      .send({ price: '4500' })
+      .send({ price: '650', active: true })
       .expect(200);
+
     try {
+      // Manual unitPrice override on PT is rejected
+      await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              unitPrice: '5500',
+              ptSections: 10,
+              ptDurationMonths: 2,
+            },
+          ],
+        })
+        .expect(400);
+
+      // Invalid duration (>12 months) rejected
+      await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 10,
+              ptDurationMonths: 13,
+            },
+          ],
+        })
+        .expect(400);
+
+      // Verify calculation = sections × rate ONLY (duration is informational and never multiplies total).
+      const pt10m1 = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 10,
+              ptDurationMonths: 1,
+            },
+          ],
+        })
+        .expect(200);
+      expect(Number(pt10m1.body.total)).toBe(6500);
+
+      const pt10m2 = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 10,
+              ptDurationMonths: 2,
+            },
+          ],
+        })
+        .expect(200);
+      expect(Number(pt10m2.body.total)).toBe(6500);
+      // Duration is fingerprinted in quoteHash even though it doesn't alter total.
+      expect(pt10m2.body.quoteHash).not.toBe(pt10m1.body.quoteHash);
+
+      const pt4m3 = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 4,
+              ptDurationMonths: 3,
+            },
+          ],
+        })
+        .expect(200);
+      expect(Number(pt4m3.body.total)).toBe(2600);
+
+      const pt6m6 = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 6,
+              ptDurationMonths: 6,
+            },
+          ],
+        })
+        .expect(200);
+      expect(Number(pt6m6.body.total)).toBe(3900);
+
+      // PT (10 sections × ₹650 = ₹6,500, 6 Months) + Fixed Monthly (₹4,000) = ₹10,500.
+      // Membership validity MUST reflect Monthly (1 month), NOT PT's 6 months.
+      const q1 = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({
+          items: [
+            { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 10,
+              ptDurationMonths: 6,
+            },
+          ],
+        })
+        .expect(200);
+      expect(Number(q1.body.total)).toBe(10500);
+
+      const issued = await admin
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          memberId,
+          membershipPlanId: monthly.id,
+          memberName: memberRes.body.name,
+          memberCode: memberRes.body.memberCode,
+          memberPhone: memberRes.body.mobile,
+          membershipType: monthly.name,
+          items: [
+            { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 10,
+              ptDurationMonths: 6,
+            },
+          ],
+          paymentMethod: 'CASH',
+          quoteHash: q1.body.quoteHash,
+        })
+        .expect(201);
+
+      expect(issued.body.memberId).toBe(memberId);
+      expect(issued.body.membershipPlanId).toBe(monthly.id);
+      expect(issued.body.paperWidthMm).toBe(100);
+      expect(issued.body.membershipStart).toBeTruthy();
+      expect(issued.body.membershipEnd).toBeTruthy();
+
+      // Expect Monthly's 1-month expiry, NOT PT's 6-month expiry.
+      const startYmd = issued.body.membershipStart.slice(0, 10) as string;
+      const endYmd = issued.body.membershipEnd.slice(0, 10) as string;
+      const startDate = new Date(`${startYmd}T00:00:00.000Z`);
+      const endDate = new Date(`${endYmd}T00:00:00.000Z`);
+      const diffDays = Math.round((endDate.getTime() - startDate.getTime()) / 86_400_000);
+      expect(diffDays).toBeGreaterThanOrEqual(28);
+      expect(diffDays).toBeLessThanOrEqual(31);
+
+      const issuedPtLine = issued.body.items.find(
+        (i: { catalogueItemId: string }) =>
+          i.catalogueItemId === pt.catalogueItemId,
+      );
+      expect(issuedPtLine.ptSections).toBe(10);
+      expect(issuedPtLine.ptDurationMonths).toBe(6);
+      expect(Number(issuedPtLine.ptRatePerSection)).toBe(650);
+      expect(Number(issuedPtLine.unitPrice)).toBe(6500);
+
+      // Existing member record preserved without duplication; receipt & history added
+      expect(await prisma.member.count()).toBe(beforeCount);
+      const detail = await admin.get(`/api/v1/members/${memberId}`).expect(200);
+      expect(detail.body.membershipPlanId).toBe(monthly.id);
+      expect(detail.body.receipts).toHaveLength(1);
+      expect(detail.body.history).toHaveLength(1);
+      expect(detail.body.history[0].receiptId).toBe(issued.body.id);
+
+      // PT-only receipt linked to the same member must NOT change regular membership plan or expiry!
+      const ptOnlyLinked = await admin
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          memberId,
+          memberName: memberRes.body.name,
+          memberCode: memberRes.body.memberCode,
+          membershipPlanId: pt.id,
+          membershipType: pt.name,
+          items: [
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 4,
+              ptDurationMonths: 12,
+            },
+          ],
+          paymentMethod: 'CASH',
+          quoteHash: (
+            await admin
+              .post('/api/v1/receipts/quote')
+              .set(CSRF)
+              .send({
+                items: [
+                  {
+                    catalogueItemId: pt.catalogueItemId,
+                    quantity: 1,
+                    ptSections: 4,
+                    ptDurationMonths: 12,
+                  },
+                ],
+              })
+              .expect(200)
+          ).body.quoteHash,
+        })
+        .expect(201);
+      expect(ptOnlyLinked.body.membershipStart).toBeNull();
+      expect(ptOnlyLinked.body.membershipEnd).toBeNull();
+      expect(Number(ptOnlyLinked.body.total)).toBe(2600);
+
+      const detailAfterPt = await admin.get(`/api/v1/members/${memberId}`).expect(200);
+      expect(detailAfterPt.body.membershipPlanId).toBe(monthly.id);
+      expect(detailAfterPt.body.membershipExpiryDate.slice(0, 10)).toBe(endYmd);
+
+      // Change Monthly 4000 -> 4500 and PT rate 650 -> 800; old receipt keeps snapshots
+      await admin
+        .patch(`/api/v1/plans/${monthly.id}`)
+        .set(CSRF)
+        .send({ price: '4500' })
+        .expect(200);
+      await admin
+        .patch(`/api/v1/plans/${pt.id}`)
+        .set(CSRF)
+        .send({ price: '800' })
+        .expect(200);
+
       const oldReceipt = await admin
         .get(`/api/v1/receipts/${issued.body.id}`)
         .expect(200);
@@ -400,20 +595,46 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         (i: { catalogueItemId: string }) =>
           i.catalogueItemId === monthly.catalogueItemId,
       );
+      const oldPtLine = oldReceipt.body.items.find(
+        (i: { catalogueItemId: string }) =>
+          i.catalogueItemId === pt.catalogueItemId,
+      );
       expect(Number(oldMonthlyLine.unitPrice)).toBe(4000);
+      expect(Number(oldPtLine.ptRatePerSection)).toBe(650);
+      expect(oldPtLine.ptSections).toBe(10);
+      expect(oldPtLine.ptDurationMonths).toBe(6);
+      expect(Number(oldPtLine.unitPrice)).toBe(6500);
 
       const q2 = await admin
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }] })
+        .send({
+          items: [
+            { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
+            {
+              catalogueItemId: pt.catalogueItemId,
+              quantity: 1,
+              ptSections: 10,
+              ptDurationMonths: 6,
+            },
+          ],
+        })
         .expect(200);
-      expect(Number(q2.body.total)).toBe(4500);
+      expect(Number(q2.body.total)).toBe(4500 + 800 * 10);
     } finally {
       await admin
         .patch(`/api/v1/plans/${monthly.id}`)
         .set(CSRF)
         .send({ price: '4000' })
         .expect(200);
+      await prisma.catalogueItem.update({
+        where: { id: pt.catalogueItemId },
+        data: { price: pt.price },
+      });
+      await prisma.membershipPlan.update({
+        where: { id: pt.id },
+        data: { price: pt.price },
+      });
     }
   });
 
@@ -644,13 +865,39 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     expect(productNames).not.toContain('Personal Training');
     expect(productNames).not.toContain('Monthly');
 
-    // Missing/zero Personal Training fee returns the exact simple error message.
-    const badPt = await staff
+    // Admin configures PT price per section = ₹650 for section-based billing tests.
+    await admin
+      .patch(`/api/v1/plans/${pt.id}`)
+      .set(CSRF)
+      .send({ price: '650', active: true })
+      .expect(200);
+
+    // Staff cannot configure or modify the PT rate.
+    await staff
+      .patch(`/api/v1/plans/${pt.id}`)
+      .set(CSRF)
+      .send({ price: '100' })
+      .expect(403);
+
+    // Manual unitPrice override on PT is rejected.
+    const badPtOverride = await staff
       .post('/api/v1/receipts/quote')
       .set(CSRF)
-      .send({ items: [{ catalogueItemId: pt.catalogueItemId, quantity: 1 }] })
+      .send({
+        items: [
+          {
+            catalogueItemId: pt.catalogueItemId,
+            quantity: 1,
+            unitPrice: '5000',
+            ptSections: 2,
+            ptDurationMonths: 2,
+          },
+        ],
+      })
       .expect(400);
-    expect(String(badPt.body.message)).toBe('Enter the Personal Training fee.');
+    expect(String(badPtOverride.body.message)).toBe(
+      'Personal Training rate is set by Admin and cannot be modified.',
+    );
 
     // Personal Training quantity != 1 is rejected by the backend.
     const badPtQty = await staff
@@ -661,7 +908,8 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
           {
             catalogueItemId: pt.catalogueItemId,
             quantity: 2,
-            unitPrice: '5000',
+            ptSections: 2,
+            ptDurationMonths: 2,
           },
         ],
       })
@@ -672,7 +920,13 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
 
     const issueWith = async (
       agent: Awaited<ReturnType<typeof adminClient>>,
-      items: Array<{ catalogueItemId: string; quantity: number; unitPrice?: string }>,
+      items: Array<{
+        catalogueItemId: string;
+        quantity: number;
+        unitPrice?: string;
+        ptSections?: number;
+        ptDurationMonths?: number;
+      }>,
       extra: Record<string, unknown> = {},
     ) => {
       const q = await agent
@@ -759,20 +1013,32 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     );
     expect(memAndProducts.total).toBe('4600');
 
-    // 4. Personal Training only (Staff).
+    // 4. Personal Training only (Staff): 10 sections × ₹650 = ₹6,500 (2 Months, informational only).
     const ptOnly = await issueWith(
       staff,
-      [{ catalogueItemId: pt.catalogueItemId, quantity: 1, unitPrice: '8500' }],
+      [
+        {
+          catalogueItemId: pt.catalogueItemId,
+          quantity: 1,
+          ptSections: 10,
+          ptDurationMonths: 2,
+        },
+      ],
       { memberName: createdMember.name, membershipType: pt.name },
     );
-    expect(ptOnly.total).toBe('8500');
+    expect(ptOnly.total).toBe('6500');
 
-    // 5. Membership + Personal Training (Staff).
+    // 5. Membership + Personal Training (Staff): ₹20,000 + 10 sections × ₹650 = ₹26,500.
     const memAndPt = await issueWith(
       staff,
       [
         { catalogueItemId: annual.catalogueItemId, quantity: 1 },
-        { catalogueItemId: pt.catalogueItemId, quantity: 1, unitPrice: '12000' },
+        {
+          catalogueItemId: pt.catalogueItemId,
+          quantity: 1,
+          ptSections: 10,
+          ptDurationMonths: 2,
+        },
       ],
       {
         memberName: createdMember.name,
@@ -780,14 +1046,19 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         membershipType: 'Annual, Personal Training',
       },
     );
-    expect(memAndPt.total).toBe('32000');
+    expect(memAndPt.total).toBe('26500');
 
     // 6. Membership + Personal Training + multiple products (Admin).
     const comboAll = await issueWith(
       admin,
       [
         { catalogueItemId: annual.catalogueItemId, quantity: 1 },
-        { catalogueItemId: pt.catalogueItemId, quantity: 1, unitPrice: '12000' },
+        {
+          catalogueItemId: pt.catalogueItemId,
+          quantity: 1,
+          ptSections: 10,
+          ptDurationMonths: 2,
+        },
         { catalogueItemId: bottle.id, quantity: 1 },
         { catalogueItemId: tshirt.id, quantity: 1 },
       ],
@@ -799,7 +1070,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         membershipType: 'Annual, Personal Training',
       },
     );
-    expect(comboAll.total).toBe('32950');
+    expect(comboAll.total).toBe('27450');
     expect(comboAll.items).toHaveLength(4);
     expect(comboAll.createdByUsername).toBe('testadmin');
     // Fixed product price override by staff is still rejected.
