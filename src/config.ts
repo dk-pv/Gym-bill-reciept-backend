@@ -71,6 +71,14 @@ export class AppConfig {
     if (raw === 'lax' || raw === 'strict' || raw === 'none') return raw;
     return this.isProduction ? 'none' : 'lax';
   })();
+  /**
+   * CHIPS (`Partitioned`) helps Chromium browsers (including Edge InPrivate) isolate and
+   * send cross-site `SameSite=None; Secure` cookies. Safari/Firefox strict modes still
+   * require same-origin (Next.js rewrite proxy) or same-site custom domains.
+   */
+  readonly cookiePartitioned = process.env.COOKIE_PARTITIONED
+    ? process.env.COOKIE_PARTITIONED === 'true'
+    : this.cookieSameSite === 'none' && this.cookieSecure;
 
   /** Optional S3-compatible object storage (Cloudflare R2 / AWS S3). */
   readonly objectStorageEndpoint =

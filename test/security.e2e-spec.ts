@@ -9,7 +9,7 @@ import {
 } from '../src/database/prisma.service.js';
 import { Prisma } from '../src/generated/prisma/client.js';
 import { RATE_LIMIT } from '../src/app.module.js';
-import { adminClient, client, createApp, CSRF } from './helpers.js';
+import { adminClient, client, createApp, CSRF, TEST_ADMIN } from './helpers.js';
 
 const item = { name: 'Security test item', price: '10' };
 
@@ -304,6 +304,65 @@ describe('Security without login (e2e)', () => {
       });
     } finally {
       poolSpy.mockRestore();
+    }
+  });
+
+  it('sets and clears HttpOnly, Secure, SameSite=None, Partitioned cookies for cross-site production config', async () => {
+    const prevSameSite = process.env.COOKIE_SAME_SITE;
+    const prevSecure = process.env.COOKIE_SECURE;
+    const prevPartitioned = process.env.COOKIE_PARTITIONED;
+    process.env.COOKIE_SAME_SITE = 'none';
+    process.env.COOKIE_SECURE = 'true';
+    delete process.env.COOKIE_PARTITIONED;
+    let prodApp: NestExpressApplication | undefined;
+    try {
+      prodApp = await createApp();
+      // Ensure the test admin account exists via the normal login helper first.
+      await adminClient(app);
+      const api = client(prodApp);
+      const loginRes = await api
+        .post('/api/v1/auth/login')
+        .set(CSRF)
+        .send({ identifier: TEST_ADMIN.username, password: TEST_ADMIN.password })
+        .expect(200);
+      const loginCookies = loginRes.headers['set-cookie'] as unknown as string[];
+      expect(loginCookies).toHaveLength(2);
+      for (const c of loginCookies) {
+        expect(c).toContain('HttpOnly');
+        expect(c).toContain('Secure');
+        expect(c).toContain('SameSite=None');
+        expect(c).toContain('Partitioned');
+        expect(c).not.toContain('Domain=');
+      }
+      expect(loginCookies.find((c) => c.startsWith('bnb_access='))).toContain(
+        'Path=/api/v1;',
+      );
+      expect(loginCookies.find((c) => c.startsWith('bnb_refresh='))).toContain(
+        'Path=/api/v1/auth;',
+      );
+
+      // Clear-cookie on failed refresh must send identical attributes so browsers delete them.
+      const clearRes = await client(prodApp)
+        .post('/api/v1/auth/refresh')
+        .set(CSRF)
+        .expect(401);
+      const clearedCookies = clearRes.headers['set-cookie'] as unknown as string[];
+      expect(clearedCookies).toHaveLength(2);
+      for (const c of clearedCookies) {
+        expect(c).toContain('HttpOnly');
+        expect(c).toContain('Secure');
+        expect(c).toContain('SameSite=None');
+        expect(c).toContain('Partitioned');
+        expect(c).not.toContain('Domain=');
+      }
+    } finally {
+      if (prodApp) await prodApp.close();
+      if (prevSameSite === undefined) delete process.env.COOKIE_SAME_SITE;
+      else process.env.COOKIE_SAME_SITE = prevSameSite;
+      if (prevSecure === undefined) delete process.env.COOKIE_SECURE;
+      else process.env.COOKIE_SECURE = prevSecure;
+      if (prevPartitioned === undefined) delete process.env.COOKIE_PARTITIONED;
+      else process.env.COOKIE_PARTITIONED = prevPartitioned;
     }
   });
 });

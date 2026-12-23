@@ -327,12 +327,16 @@ export class AuthService implements OnModuleInit {
   }
 
   private cookieBase(path: string): CookieOptions {
-    return {
+    const opts: CookieOptions = {
       httpOnly: true,
       secure: this.config.cookieSecure,
       sameSite: this.config.cookieSameSite,
       path,
     };
+    if (this.config.cookiePartitioned) {
+      opts.partitioned = true;
+    }
+    return opts;
   }
 
   private setSessionCookies(
