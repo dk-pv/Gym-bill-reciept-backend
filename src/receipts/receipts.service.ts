@@ -363,8 +363,8 @@ export class ReceiptsService {
               requestHash,
               reissuedFromId: reissue?.originalId,
               createdByAdminId: admin?.id ?? null,
-              createdByUsername: admin?.username ?? null,
-              createdByName: admin?.fullName?.trim() || admin?.username || null,
+              createdByUsername: null,
+              createdByName: admin?.fullName?.trim() || admin?.email || null,
               createdByRole: admin?.role ?? null,
               items: {
                 create: lines.map(
@@ -925,28 +925,78 @@ export class ReceiptsService {
   }
 
   private async loadLines(db: Db, lines: ReceiptLineDto[]) {
-    const ids = lines.map((l) => l.catalogueItemId);
-    if (new Set(ids).size !== ids.length) {
+    const catalogueIds = lines.flatMap((l) =>
+      l.catalogueItemId ? [l.catalogueItemId] : [],
+    );
+    if (new Set(catalogueIds).size !== catalogueIds.length) {
       throw new BadRequestException(
         'List each catalogue item once and use quantity instead',
       );
     }
-    const found = await db.catalogueItem.findMany({
-      where: { id: { in: ids } },
-      include: {
-        membershipPlan: {
-          select: {
-            id: true,
-            pricingType: true,
-            durationValue: true,
-            durationUnit: true,
-            archivedAt: true,
+    const found = catalogueIds.length
+      ? await db.catalogueItem.findMany({
+          where: { id: { in: catalogueIds } },
+          include: {
+            membershipPlan: {
+              select: {
+                id: true,
+                pricingType: true,
+                durationValue: true,
+                durationUnit: true,
+                archivedAt: true,
+              },
+            },
           },
-        },
-      },
-    });
+        })
+      : [];
     const byId = new Map(found.map((item) => [item.id, item]));
     return lines.map((line) => {
+      if (!line.catalogueItemId) {
+        const customName = line.customName?.trim();
+        if (!customName) {
+          throw new BadRequestException('Enter an item description.');
+        }
+        if (
+          line.ptSections !== undefined ||
+          line.ptDurationMonths !== undefined
+        ) {
+          throw new BadRequestException(
+            'Sections and duration are only valid for Personal Training.',
+          );
+        }
+        if (line.unitPrice === undefined) {
+          throw new BadRequestException('Enter a valid amount for the item.');
+        }
+        const unitPrice = new Decimal(line.unitPrice);
+        if (unitPrice.lte(0)) {
+          throw new BadRequestException('Item amount must be greater than 0.');
+        }
+        return {
+          item: {
+            id: null as string | null,
+            name: customName,
+            sacCode: null as string | null,
+            gstRate: new Decimal(0),
+            membershipPlan: null as null | {
+              id: string;
+              pricingType: string;
+              durationValue: number;
+              durationUnit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS';
+              archivedAt: Date | null;
+            },
+          },
+          quantity: line.quantity,
+          unitPrice,
+          ptSections: null as number | null,
+          ptDurationMonths: null as number | null,
+          ptRatePerSection: null as Decimal | null,
+        };
+      }
+      if (line.customName !== undefined) {
+        throw new BadRequestException(
+          'Catalogue items cannot override their description.',
+        );
+      }
       const item = byId.get(line.catalogueItemId);
       if (!item?.active || item.membershipPlan?.archivedAt) {
         throw new BadRequestException(
@@ -1013,7 +1063,13 @@ export class ReceiptsService {
         );
       }
       return {
-        item,
+        item: {
+          id: item.id as string | null,
+          name: item.name,
+          sacCode: item.sacCode,
+          gstRate: item.gstRate,
+          membershipPlan: item.membershipPlan,
+        },
         quantity: line.quantity,
         unitPrice: new Decimal(item.price),
         ptSections: null as number | null,

@@ -116,16 +116,27 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
   };
 
   it('enforces staff creation, privilege escalation blocks, RBAC matrix, and creator scoping', async () => {
-    // 1. Admin cannot create staff with a role field or mismatched passwords.
+    // 1. Admin cannot create staff with a role/username field or mismatched passwords.
     await admin
       .post('/api/v1/admin/staff')
       .set(CSRF)
       .send({
         fullName: 'Hack Staff',
-        username: 'hackstaff',
+        email: 'hackstaff@test.local',
         password: 'StaffPassword123!',
         confirmPassword: 'StaffPassword123!',
         role: 'ADMIN',
+      })
+      .expect(400);
+    await admin
+      .post('/api/v1/admin/staff')
+      .set(CSRF)
+      .send({
+        fullName: 'Old Username Staff',
+        email: 'olduser@test.local',
+        username: 'olduser',
+        password: 'StaffPassword123!',
+        confirmPassword: 'StaffPassword123!',
       })
       .expect(400);
 
@@ -134,19 +145,19 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .set(CSRF)
       .send({
         fullName: 'Mismatch Staff',
-        username: 'mismatch',
+        email: 'mismatch@test.local',
         password: 'StaffPassword123!',
         confirmPassword: 'OtherPassword123!',
       })
       .expect(400);
 
-    // 2. Admin creates two STAFF accounts (no passwordHash leaked).
+    // 2. Admin creates two STAFF accounts with email + password (no passwordHash or username leaked).
     const s1Res = await admin
       .post('/api/v1/admin/staff')
       .set(CSRF)
       .send({
         fullName: 'Arjun Desk',
-        username: 'arjun.staff',
+        email: 'Arjun.Staff@test.local',
         mobile: '+91 9876500001',
         password: 'ArjunPassword123!',
         confirmPassword: 'ArjunPassword123!',
@@ -155,16 +166,28 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .expect(201);
     expect(s1Res.body.role).toBe('STAFF');
     expect(s1Res.body.fullName).toBe('Arjun Desk');
+    expect(s1Res.body.email).toBe('arjun.staff@test.local');
     expect(s1Res.body.mobile).toBe('+91 9876500001');
     expect('passwordHash' in s1Res.body).toBe(false);
+    expect('username' in s1Res.body).toBe(false);
 
-    // Duplicate username rejected.
+    // Duplicate email rejected case-insensitively (including admin emails).
     await admin
       .post('/api/v1/admin/staff')
       .set(CSRF)
       .send({
         fullName: 'Duplicate Arjun',
-        username: 'arjun.staff',
+        email: 'ARJUN.STAFF@test.local',
+        password: 'ArjunPassword123!',
+        confirmPassword: 'ArjunPassword123!',
+      })
+      .expect(409);
+    await admin
+      .post('/api/v1/admin/staff')
+      .set(CSRF)
+      .send({
+        fullName: 'Admin Email Reuse',
+        email: TEST_ADMIN.email,
         password: 'ArjunPassword123!',
         confirmPassword: 'ArjunPassword123!',
       })
@@ -175,7 +198,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .set(CSRF)
       .send({
         fullName: 'Priya Desk',
-        username: 'priya.staff',
+        email: 'priya.staff@test.local',
         mobile: '+971 501234567',
         password: 'PriyaPassword123!',
         confirmPassword: 'PriyaPassword123!',
@@ -183,37 +206,39 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       })
       .expect(201);
 
-    // 3. Invalid login never reveals username existence.
+    // 3. Invalid login never reveals email existence.
     const anon = client(app);
     const wrongPass = await anon
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: 'arjun.staff', password: 'WrongPassword!' })
+      .send({ email: 'arjun.staff@test.local', password: 'WrongPassword!' })
       .expect(401);
     const unknownUser = await anon
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: 'nobody.here', password: 'WrongPassword!' })
+      .send({ email: 'nobody.here@test.local', password: 'WrongPassword!' })
       .expect(401);
-    expect(wrongPass.body.message).toBe('Invalid username or password.');
-    expect(unknownUser.body.message).toBe('Invalid username or password.');
+    expect(wrongPass.body.message).toBe('Invalid email or password.');
+    expect(unknownUser.body.message).toBe('Invalid email or password.');
 
-    // 4. Both staff log in and verify /auth/me.
+    // 4. Both staff log in using email + password and verify /auth/me.
     const staff1 = client(app);
     const login1 = await staff1
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: 'arjun.staff', password: 'ArjunPassword123!' })
+      .send({ email: 'arjun.staff@test.local', password: 'ArjunPassword123!' })
       .expect(200);
     expect(login1.body.role).toBe('STAFF');
+    expect(login1.body.email).toBe('arjun.staff@test.local');
     expect(login1.body.lastLoginAt).toBeTruthy();
     expect('passwordHash' in login1.body).toBe(false);
+    expect('username' in login1.body).toBe(false);
 
     const staff2 = client(app);
     await staff2
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: 'priya.staff', password: 'PriyaPassword123!' })
+      .send({ email: 'priya.staff@test.local', password: 'PriyaPassword123!' })
       .expect(200);
 
     expect((await staff1.get('/api/v1/auth/me').expect(200)).body.role).toBe('STAFF');
@@ -281,11 +306,10 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
     // 7. Creator tracking & per-staff receipt isolation.
     const rAdmin = await issueFor(admin, 'Admin Customer');
     expect(rAdmin.body.createdByRole).toBe('ADMIN');
-    expect(rAdmin.body.createdByUsername).toBe(TEST_ADMIN.username);
+    expect(rAdmin.body.createdByName).toBe(TEST_ADMIN.fullName);
 
     const rStaff1 = await issueFor(staff1, 'Arjun Customer');
     expect(rStaff1.body.createdByAdminId).toBe(s1Res.body.id);
-    expect(rStaff1.body.createdByUsername).toBe('arjun.staff');
     expect(rStaff1.body.createdByName).toBe('Arjun Desk');
     expect(rStaff1.body.createdByRole).toBe('STAFF');
 
@@ -361,7 +385,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .send(await reissueBody(staff1, 'Fix spelling', 'Arjun Customer Fixed'))
       .expect(201);
     expect(staffOwnReissue.body.createdByAdminId).toBe(s1Res.body.id);
-    expect(staffOwnReissue.body.createdByUsername).toBe('arjun.staff');
+    expect(staffOwnReissue.body.createdByName).toBe('Arjun Desk');
     expect(staffOwnReissue.body.createdByRole).toBe('STAFF');
     expect(staffOwnReissue.body.reissuedFrom.id).toBe(rStaff1.body.id);
     const adminStaffReissue = await admin
@@ -419,21 +443,21 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
     try {
       const freshAdmin = await adminClient(fresh);
       const staff = (await freshAdmin.get('/api/v1/admin/staff').expect(200)).body
-        .data as Array<{ id: string; username: string }>;
-      const arjun = staff.find((u) => u.username === 'arjun.staff')!;
+        .data as Array<{ id: string; email: string }>;
+      const arjun = staff.find((u) => u.email === 'arjun.staff@test.local')!;
 
       const anon = client(fresh);
       // Deactivated staff with right password returns 403; wrong password returns generic 401.
       const deactivatedLogin = await anon
         .post('/api/v1/auth/login')
         .set(CSRF)
-        .send({ identifier: 'arjun.staff', password: 'ArjunPassword123!' })
+        .send({ email: 'arjun.staff@test.local', password: 'ArjunPassword123!' })
         .expect(403);
       expect(deactivatedLogin.body.message).toBe('Your account has been deactivated.');
       await anon
         .post('/api/v1/auth/login')
         .set(CSRF)
-        .send({ identifier: 'arjun.staff', password: 'WrongPassword!' })
+        .send({ email: 'arjun.staff@test.local', password: 'WrongPassword!' })
         .expect(401);
 
       // Activate, sign in, reset password -> active session immediately revoked & old password fails.
@@ -445,7 +469,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       await sClient
         .post('/api/v1/auth/login')
         .set(CSRF)
-        .send({ identifier: 'arjun.staff', password: 'ArjunPassword123!' })
+        .send({ email: 'arjun.staff@test.local', password: 'ArjunPassword123!' })
         .expect(200);
       await freshAdmin
         .post(`/api/v1/admin/staff/${arjun.id}/reset-password`)
@@ -464,12 +488,12 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
         await sThird
           .post('/api/v1/auth/login')
           .set(CSRF)
-          .send({ identifier: 'arjun.staff', password: 'ArjunPassword123!' })
+          .send({ email: 'arjun.staff@test.local', password: 'ArjunPassword123!' })
           .expect(401);
         await sThird
           .post('/api/v1/auth/login')
           .set(CSRF)
-          .send({ identifier: 'arjun.staff', password: 'NewArjunPassword456!' })
+          .send({ email: 'arjun.staff@test.local', password: 'NewArjunPassword456!' })
           .expect(200);
         await sThird.post('/api/v1/auth/logout').set(CSRF).expect(200);
         await sThird.get('/api/v1/auth/me').expect(401);
@@ -523,7 +547,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       await staff
         .post('/api/v1/auth/login')
         .set(CSRF)
-        .send({ identifier: 'arjun.staff', password: 'NewArjunPassword456!' })
+        .send({ email: 'arjun.staff@test.local', password: 'NewArjunPassword456!' })
         .expect(200);
       await staff.get('/api/v1/admin/admins').expect(403);
       await staff
@@ -547,8 +571,8 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
         ),
       ).toBe(true);
       const primaryAdminId = (
-        initialList.body.data as Array<{ id: string; username: string }>
-      ).find((a) => a.username === TEST_ADMIN.username)!.id;
+        initialList.body.data as Array<{ id: string; email: string }>
+      ).find((a) => a.email === TEST_ADMIN.email)!.id;
 
       await freshAdmin
         .post(`/api/v1/admin/admins/${primaryAdminId}/deactivate`)
@@ -565,9 +589,8 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       await expect(
         adminsSvc.setActive(primaryAdminId, false, {
           id: '00000000-0000-4000-8000-000000000099',
-          username: 'other-admin',
           fullName: 'Other Admin',
-          email: null,
+          email: 'other@test.local',
           mobile: null,
           role: 'ADMIN',
           active: true,
@@ -650,7 +673,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       await secondAdmin
         .post('/api/v1/auth/login')
         .set(CSRF)
-        .send({ identifier: 'karthik@barnbox.com', password: 'KarthikPassword1!' })
+        .send({ email: 'karthik@barnbox.com', password: 'KarthikPassword1!' })
         .expect(200);
       await secondAdmin.get('/api/v1/admin/admins').expect(200);
 
@@ -720,7 +743,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
           .post('/api/v1/auth/login')
           .set(CSRF)
           .send({
-            identifier: 'karthik.owner@barnbox.com',
+            email: 'karthik.owner@barnbox.com',
             password: 'KarthikPassword1!',
           })
           .expect(401);
@@ -728,7 +751,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
           .post('/api/v1/auth/login')
           .set(CSRF)
           .send({
-            identifier: 'karthik.owner@barnbox.com',
+            email: 'karthik.owner@barnbox.com',
             password: 'NewKarthikPassword2!',
           })
           .expect(200);

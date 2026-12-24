@@ -30,8 +30,8 @@ export const client = (app: NestExpressApplication) =>
   request.agent(app.getHttpServer());
 
 export const TEST_ADMIN = {
-  username: 'testadmin',
   email: 'admin@test.local',
+  fullName: 'Test Admin',
   password: 'TestAdminPassword123!',
 };
 
@@ -41,21 +41,21 @@ export async function adminClient(app: NestExpressApplication) {
   const auth = app.get(AuthService);
   const passwordHash = await auth.hashPassword(TEST_ADMIN.password);
   await prisma.adminUser.upsert({
-    where: { username: TEST_ADMIN.username },
+    where: { email: TEST_ADMIN.email },
     create: {
-      username: TEST_ADMIN.username,
+      fullName: TEST_ADMIN.fullName,
       email: TEST_ADMIN.email,
       passwordHash,
       role: 'ADMIN',
       active: true,
     },
-    update: { passwordHash, role: 'ADMIN', active: true },
+    update: { fullName: TEST_ADMIN.fullName, passwordHash, role: 'ADMIN', active: true },
   });
   const agent = request.agent(app.getHttpServer());
   const res = await agent
     .post('/api/v1/auth/login')
     .set(CSRF)
-    .send({ identifier: TEST_ADMIN.username, password: TEST_ADMIN.password });
+    .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password });
   if (res.status !== 200) {
     throw new Error(`Test admin login failed (${res.status}): ${JSON.stringify(res.body)}`);
   }
@@ -65,17 +65,20 @@ export async function adminClient(app: NestExpressApplication) {
 /** Ensures a STAFF account exists and returns an authenticated supertest agent. */
 export async function staffClient(
   app: NestExpressApplication,
-  username = 'teststaff',
+  emailOrHandle = 'teststaff@test.local',
   password = 'TestStaffPassword123!',
   fullName = 'Test Staff',
 ) {
+  const email = (emailOrHandle.includes('@') ? emailOrHandle : `${emailOrHandle}@test.local`)
+    .trim()
+    .toLowerCase();
   const prisma = app.get(PrismaService);
   const auth = app.get(AuthService);
   const passwordHash = await auth.hashPassword(password);
   const user = await prisma.adminUser.upsert({
-    where: { username },
+    where: { email },
     create: {
-      username,
+      email,
       fullName,
       passwordHash,
       role: 'STAFF',
@@ -87,7 +90,7 @@ export async function staffClient(
   const res = await agent
     .post('/api/v1/auth/login')
     .set(CSRF)
-    .send({ identifier: username, password });
+    .send({ email, password });
   if (res.status !== 200) {
     throw new Error(`Test staff login failed (${res.status}): ${JSON.stringify(res.body)}`);
   }

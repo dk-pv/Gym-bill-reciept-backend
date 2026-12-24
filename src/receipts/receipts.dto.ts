@@ -37,9 +37,20 @@ const MONEY_MESSAGE = {
 };
 
 export class ReceiptLineDto {
-  @IsUUID() catalogueItemId: string;
+  /** Omit only when adding a manual custom receipt item (requires customName + unitPrice). */
+  @IsOptional() @IsUUID() catalogueItemId?: string;
+  /** Manual custom item description (only valid when catalogueItemId is omitted). */
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @IsString()
+  @Length(1, 120)
+  @Matches(/\S/, { message: 'Item description must not be blank' })
+  @ReceiptText()
+  customName?: string;
   @IsInt() @Min(1) @Max(1000) quantity: number;
-  /** Rejected on server; prices always come from database configuration. */
+  /** Rejected on server for catalogue items; required (> 0) for manual custom items. */
   @IsOptional()
   @Matches(/^\d+(\.\d{1,2})?$/, {
     message: 'unitPrice must be an amount like "3500" or "3500.00"',

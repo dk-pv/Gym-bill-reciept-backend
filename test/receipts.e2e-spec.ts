@@ -665,7 +665,7 @@ describe('Billing (e2e)', () => {
       }
       expect(await prisma.receipt.count()).toBe(countAfterSave);
       expect(await prisma.receiptCounter.findMany()).toEqual(countersAfterSave);
-      expect(saved.body.createdByUsername).toBe('testadmin');
+      expect(saved.body.createdByName).toBe('Test Admin');
       expect(saved.body.createdByAdminId).toEqual(expect.any(String));
     });
 
@@ -685,6 +685,91 @@ describe('Billing (e2e)', () => {
       expect(saved.body.memberId).toBe(defaultMember.id);
       expect(saved.body.memberName).toBe('Asha Menon');
       expect(saved.body.total).toBe('199');
+    });
+
+    it('supports manual custom items alone and combined with catalogue items, with full validation and PDF export', async () => {
+      // Invalid custom items are rejected.
+      await issue({
+        memberId: defaultMember.id,
+        items: [{ customName: '   ', unitPrice: '500', quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      await issue({
+        memberId: defaultMember.id,
+        items: [{ customName: 'Locker Fee', quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      await issue({
+        memberId: defaultMember.id,
+        items: [{ customName: 'Locker Fee', unitPrice: '0', quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      await issue({
+        memberId: defaultMember.id,
+        items: [
+          {
+            catalogueItemId: towel.id,
+            customName: 'Override Attempt',
+            quantity: 1,
+          },
+        ],
+        paymentMethod: 'CASH',
+      }).expect(400);
+
+      // Multiple custom items only (works even if catalogue has zero products/plans).
+      const customOnly = (
+        await issue({
+          memberId: defaultMember.id,
+          items: [
+            { customName: 'Locker Fee', unitPrice: '500', quantity: 1 },
+            { customName: 'Diet Consultation', unitPrice: '750.50', quantity: 2 },
+          ],
+          discount: '100',
+          paymentMethod: 'CASH',
+        }).expect(201)
+      ).body;
+      expect(customOnly.subtotal).toBe('2001');
+      expect(customOnly.discount).toBe('100');
+      expect(customOnly.total).toBe('1901');
+      expect(customOnly.items[0].catalogueItemId).toBeNull();
+      expect(customOnly.items[0].name).toBe('Locker Fee');
+      expect(customOnly.items[1].catalogueItemId).toBeNull();
+      expect(customOnly.items[1].amount).toBe('1501');
+
+      // PDF export works for custom-only receipts.
+      const customPdf = await pdf(customOnly.id, 'thermal');
+      expect((customPdf.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+      // Combined: membership plan + product + custom item on one receipt.
+      const combined = (
+        await issue({
+          memberId: defaultMember.id,
+          items: [
+            { catalogueItemId: monthly.id, quantity: 1 },
+            { catalogueItemId: towel.id, quantity: 1 },
+            { customName: 'Registration Fee', unitPrice: '300', quantity: 1 },
+          ],
+          paymentMethod: 'CASH',
+        }).expect(201)
+      ).body;
+      expect(combined.subtotal).toBe('1899.5');
+      expect(combined.total).toBe('1899.5');
+      expect(combined.items).toHaveLength(3);
+
+      // Edit & Reissue preserves custom items cleanly.
+      const reissued = (
+        await reissue(customOnly.id, {
+          memberId: defaultMember.id,
+          items: [
+            { customName: 'Locker Fee', unitPrice: '600', quantity: 1 },
+          ],
+          paymentMethod: 'CASH',
+          reason: 'Updated custom fee',
+        }).expect(201)
+      ).body;
+      expect(reissued.total).toBe('600');
+      expect(reissued.items[0].catalogueItemId).toBeNull();
+      expect(reissued.reissuedFrom.id).toBe(customOnly.id);
     });
   });
 
@@ -1264,7 +1349,7 @@ describe('Billing (e2e)', () => {
         const failed = await request(server)
           .post('/api/v1/auth/login')
           .set(CSRF)
-          .send({ identifier: 'testadmin', password: 'TestPassword123!' })
+          .send({ email: 'admin@test.local', password: 'TestPassword123!' })
           .expect(503);
         expect(failed.body).toEqual({ statusCode: 503, message: DB_UNREACHABLE });
       } finally {
@@ -1311,7 +1396,7 @@ describe('Billing (e2e)', () => {
         const failed = await request(server)
           .post('/api/v1/auth/login')
           .set(CSRF)
-          .send({ identifier: 'testadmin', password: 'TestPassword123!' })
+          .send({ email: 'admin@test.local', password: 'TestPassword123!' })
           .expect(503);
         expect(failed.body).toEqual({ statusCode: 503, message: DB_NOT_SET_UP });
         expect(logged.mock.calls.map((c) => String(c[0]))).toContain(

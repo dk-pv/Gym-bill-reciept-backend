@@ -11,6 +11,10 @@ if (existsSync('.env')) process.loadEnvFile('.env');
 const raw = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL;
 const url = raw ? new URL(raw) : undefined;
 url?.searchParams.set('schema', 'gym_billing');
+// Neon direct computes can take >5s to wake from idle; Prisma CLI defaults to 5s.
+if (url && !url.searchParams.has('connect_timeout')) {
+  url.searchParams.set('connect_timeout', '30');
+}
 
 export default defineConfig({
   schema: 'prisma/schema.prisma',

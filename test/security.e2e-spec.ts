@@ -371,7 +371,7 @@ describe('Security without login (e2e)', () => {
       const loginRes = await api
         .post('/api/v1/auth/login')
         .set(CSRF)
-        .send({ identifier: TEST_ADMIN.username, password: TEST_ADMIN.password })
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
         .expect(200);
       const loginCookies = loginRes.headers['set-cookie'] as unknown as string[];
       expect(loginCookies).toHaveLength(2);

@@ -34,7 +34,7 @@ const ARGON_OPTIONS = {
   parallelism: 1,
 } as const;
 
-// Precomputed valid Argon2id hash so unknown-username logins still execute Argon2 verification.
+// Precomputed valid Argon2id hash so unknown-email logins still execute Argon2 verification.
 const DUMMY_PASSWORD_HASH =
   '$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
@@ -56,21 +56,20 @@ export class AuthService implements OnModuleInit {
 
   /**
    * Optional controlled bootstrap for initial deployment: creates the first ADMIN account
-   * only when ADMIN_USERNAME and ADMIN_PASSWORD are provided and no admins exist yet.
+   * only when ADMIN_EMAIL and ADMIN_PASSWORD are provided and no admins exist yet.
    */
   async onModuleInit() {
-    const username = process.env.ADMIN_USERNAME?.trim().toLowerCase();
-    const email = process.env.ADMIN_EMAIL?.trim().toLowerCase() || null;
+    const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
     const password = process.env.ADMIN_PASSWORD;
-    if (!username || !password) return;
+    if (!email || !password) return;
     try {
       const count = await this.prisma.adminUser.count();
       if (count > 0) return;
       const passwordHash = await this.hashPassword(password);
       await this.prisma.adminUser.create({
-        data: { username, email, passwordHash, role: 'ADMIN', active: true },
+        data: { fullName: 'Admin', email, passwordHash, role: 'ADMIN', active: true },
       });
-      this.log.log(`Seeded initial admin user "${username}"`);
+      this.log.log(`Seeded initial admin user "${email}"`);
     } catch {
       // Ignored if database is unreachable or unmigrated at boot; startupCheck reports it.
     }
@@ -84,13 +83,13 @@ export class AuthService implements OnModuleInit {
     return verify(passwordHash, password).catch(() => false);
   }
 
-  async login(identifier: string, password: string, res: Response) {
-    const normalized = identifier.trim().toLowerCase();
-    const admin = normalized
+  async login(rawEmail: string, password: string, res: Response) {
+    const email = rawEmail.trim().toLowerCase();
+    const admin = email
       ? await this.prisma.withRetry(() =>
           this.prisma.adminUser.findFirst({
             where: {
-              OR: [{ username: normalized }, { email: normalized }],
+              email: { equals: email, mode: 'insensitive' },
             },
           }),
         )
@@ -101,9 +100,9 @@ export class AuthService implements OnModuleInit {
       password,
     );
     if (!admin || !ok) {
-      throw new UnauthorizedException('Invalid username or password.');
+      throw new UnauthorizedException('Invalid email or password.');
     }
-    // Only reveal deactivation after password verification so usernames cannot be enumerated.
+    // Only reveal deactivation after password verification so emails cannot be enumerated.
     if (!admin.active) {
       throw new ForbiddenException('Your account has been deactivated.');
     }
@@ -112,7 +111,7 @@ export class AuthService implements OnModuleInit {
     const sessionId = randomUUID();
     const { accessToken, refreshToken, expiresAt } = this.issueTokens(
       admin.id,
-      admin.username,
+      admin.email,
       admin.role,
       sessionId,
     );
@@ -129,21 +128,21 @@ export class AuthService implements OnModuleInit {
       where: { id: admin.id },
       data: { lastLoginAt: now },
     });
+    const label = admin.email ?? admin.id;
     await this.audit.record({
       actorId: admin.id,
-      actorName: admin.fullName?.trim() || admin.username,
+      actorName: admin.fullName?.trim() || admin.email || null,
       actorRole: admin.role,
       action: 'LOGIN',
       targetType: 'auth',
       targetId: admin.id,
-      summary: `${admin.role} "${admin.username}" signed in`,
+      summary: `${admin.role} "${label}" signed in`,
     });
     this.setSessionCookies(res, accessToken, refreshToken);
-    this.log.log(`${admin.role} "${admin.username}" signed in`);
+    this.log.log(`${admin.role} "${label}" signed in`);
     return {
       id: admin.id,
-      username: admin.username,
-      fullName: admin.fullName ?? admin.username,
+      fullName: admin.fullName ?? admin.email ?? 'User',
       email: admin.email,
       mobile: admin.mobile,
       role: admin.role,
@@ -216,7 +215,7 @@ export class AuthService implements OnModuleInit {
 
     const rotated = this.issueTokens(
       session.admin.id,
-      session.admin.username,
+      session.admin.email,
       session.admin.role,
       session.id,
     );
@@ -248,8 +247,7 @@ export class AuthService implements OnModuleInit {
     this.setSessionCookies(res, rotated.accessToken, rotated.refreshToken);
     return {
       id: session.admin.id,
-      username: session.admin.username,
-      fullName: session.admin.fullName ?? session.admin.username,
+      fullName: session.admin.fullName ?? session.admin.email ?? 'User',
       email: session.admin.email,
       mobile: session.admin.mobile,
       role: session.admin.role,
@@ -281,12 +279,13 @@ export class AuthService implements OnModuleInit {
       });
     }
     if (admin) {
+      const label = admin.email ?? admin.fullName ?? admin.id;
       await this.audit.record({
         actor: admin,
         action: 'LOGOUT',
         targetType: 'auth',
         targetId: admin.id,
-        summary: `${admin.role} "${admin.username}" signed out`,
+        summary: `${admin.role} "${label}" signed out`,
       });
     }
     this.clearSessionCookies(res);
@@ -295,13 +294,13 @@ export class AuthService implements OnModuleInit {
 
   private issueTokens(
     adminId: string,
-    username: string,
+    email: string | null,
     role: AdminRole,
     sessionId: string,
   ) {
     const accessPayload: AccessTokenPayload = {
       sub: adminId,
-      username,
+      email,
       role,
       sid: sessionId,
       typ: 'access',

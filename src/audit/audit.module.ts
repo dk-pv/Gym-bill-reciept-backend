@@ -56,7 +56,7 @@ export type AuditAction =
   | 'ADMIN_PASSWORD_RESET';
 
 export interface RecordAuditInput {
-  actor?: Pick<AuthenticatedAdmin, 'id' | 'username' | 'fullName' | 'role'> | null;
+  actor?: Pick<AuthenticatedAdmin, 'id' | 'email' | 'fullName' | 'role'> | null;
   actorId?: string | null;
   actorName?: string | null;
   actorRole?: AdminRole | null;
@@ -94,7 +94,7 @@ export class AuditService {
       actorId: input.actor?.id ?? input.actorId ?? null,
       actorName:
         input.actor?.fullName?.trim() ||
-        input.actor?.username ||
+        input.actor?.email ||
         input.actorName ||
         null,
       actorRole: input.actor?.role ?? input.actorRole ?? null,

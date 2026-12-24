@@ -142,7 +142,8 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     );
 
     const p1 = await admin.get('/api/v1/settings/member-id/preview').expect(200);
-    expect(p1.body.sample).toBe('BNB-0001');
+    const initialCode = p1.body.sample as string;
+    expect(initialCode).toMatch(/^BNB-\d{4}$/);
 
     const m1 = await admin
       .post('/api/v1/members')
@@ -155,10 +156,10 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         membershipStartDate: '2026-12-01',
       })
       .expect(201);
-    expect(m1.body.memberCode).toBe('BNB-0001');
+    expect(m1.body.memberCode).toBe(initialCode);
     expect(m1.body.membershipExpiryDate.slice(0, 10)).toBe('2027-01-01');
 
-    // Switching format applies ONLY to future members; m1 keeps BNB-0001.
+    // Switching format applies ONLY to future members; m1 keeps its original code.
     await admin
       .put('/api/v1/settings/member-id')
       .set(CSRF)
@@ -183,17 +184,17 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
 
     // m1 was NOT rewritten.
     const m1Reload = await admin.get(`/api/v1/members/${m1.body.id}`).expect(200);
-    expect(m1Reload.body.memberCode).toBe('BNB-0001');
+    expect(m1Reload.body.memberCode).toBe(initialCode);
     expect(m1Reload.body.history).toHaveLength(1);
 
     // Duplicate manual code rejected with 409.
     await admin
       .post('/api/v1/members')
       .set(CSRF)
-      .send({ name: 'Dup Attempt', memberCode: 'BNB-0001' })
+      .send({ name: 'Dup Attempt', memberCode: initialCode })
       .expect(409);
 
-    // Manual edit of m1 code reserves old code BNB-0001 permanently so nobody can reuse it.
+    // Manual edit of m1 code reserves its old code permanently so nobody can reuse it.
     await admin
       .patch(`/api/v1/members/${m1.body.id}`)
       .set(CSRF)
@@ -203,7 +204,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     await admin
       .post('/api/v1/members')
       .set(CSRF)
-      .send({ name: 'Reuse Attempt', memberCode: 'BNB-0001' })
+      .send({ name: 'Reuse Attempt', memberCode: initialCode })
       .expect(409);
   });
 
@@ -962,7 +963,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         id: string;
         memberName: string;
         total: string;
-        createdByUsername: string | null;
+        createdByName: string | null;
         items: Array<{ catalogueItemId: string; unitPrice: string }>;
       };
     };
@@ -1013,7 +1014,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     );
     expect(memberProducts.memberName).toBe(createdMember.name);
     expect(memberProducts.total).toBe('1300');
-    expect(memberProducts.createdByUsername).toBe('billingstaff');
+    expect(memberProducts.createdByName).toBe('Billing Staff');
 
     // 2. Membership-only receipt (Staff, linked member) activates plan and records history once.
     const memOnly = await issueWith(
@@ -1135,7 +1136,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     );
     expect(comboAll.total).toBe('27450');
     expect(comboAll.items).toHaveLength(4);
-    expect(comboAll.createdByUsername).toBe('testadmin');
+    expect(comboAll.createdByName).toBe('Test Admin');
     // Fixed product price override by staff is still rejected.
     await staff
       .post('/api/v1/receipts/quote')

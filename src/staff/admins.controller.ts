@@ -125,7 +125,6 @@ class ResetAdminPasswordDto {
 
 const ADMIN_SELECT = {
   id: true,
-  username: true,
   fullName: true,
   email: true,
   mobile: true,
@@ -135,16 +134,6 @@ const ADMIN_SELECT = {
   createdAt: true,
   updatedAt: true,
 } as const;
-
-function sanitizeUsernameBase(email: string): string {
-  const local = email.split('@')[0] ?? 'admin';
-  const cleaned = local
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 42);
-  return cleaned.length >= 3 ? cleaned : `admin-${cleaned || 'user'}`;
-}
 
 @Injectable()
 export class AdminsService {
@@ -163,7 +152,6 @@ export class AdminsService {
             OR: [
               { fullName: { contains: q, mode: 'insensitive' } },
               { email: { contains: q, mode: 'insensitive' } },
-              { username: { contains: q, mode: 'insensitive' } },
               { mobile: { contains: q } },
             ],
           }
@@ -180,26 +168,10 @@ export class AdminsService {
       this.prisma.adminUser.count({ where: { role: 'ADMIN', active: true } }),
     );
     return {
-      data: rows.map((u) => ({ ...u, fullName: u.fullName ?? u.username })),
+      data: rows.map((u) => ({ ...u, fullName: u.fullName ?? u.email ?? 'Admin' })),
       total: rows.length,
       activeCount,
     };
-  }
-
-  private async pickUniqueUsername(
-    tx: Prisma.TransactionClient,
-    email: string,
-  ): Promise<string> {
-    const base = sanitizeUsernameBase(email);
-    for (let i = 0; i < 100; i++) {
-      const candidate = i === 0 ? base : `${base}-${i + 1}`.slice(0, 80);
-      const exists = await tx.adminUser.findUnique({
-        where: { username: candidate },
-        select: { id: true },
-      });
-      if (!exists) return candidate;
-    }
-    return `${base}-${Date.now().toString(36)}`.slice(0, 80);
   }
 
   async create(
@@ -225,10 +197,8 @@ export class AdminsService {
             'An account with this email address already exists.',
           );
         }
-        const username = await this.pickUniqueUsername(tx, email);
         const created = await tx.adminUser.create({
           data: {
-            username,
             fullName,
             email,
             mobile,
@@ -244,11 +214,11 @@ export class AdminsService {
             action: 'ADMIN_CREATED',
             targetType: 'admin',
             targetId: created.id,
-            summary: `Created admin account "${created.email ?? created.username}" (${fullName})`,
+            summary: `Created admin account "${created.email ?? fullName}" (${fullName})`,
           },
           tx,
         );
-        return { ...created, fullName: created.fullName ?? created.username };
+        return { ...created, fullName: created.fullName ?? created.email ?? 'Admin' };
       });
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
@@ -271,7 +241,6 @@ export class AdminsService {
           where: { id, role: 'ADMIN' },
           select: {
             id: true,
-            username: true,
             fullName: true,
             email: true,
             mobile: true,
@@ -332,7 +301,7 @@ export class AdminsService {
           });
         }
 
-        const label = updated.email ?? updated.username;
+        const label = updated.email ?? updated.fullName ?? updated.id;
         if (profileChanged) {
           await this.audit.record(
             {
@@ -360,7 +329,7 @@ export class AdminsService {
           );
         }
 
-        return { ...updated, fullName: updated.fullName ?? updated.username };
+        return { ...updated, fullName: updated.fullName ?? updated.email ?? 'Admin' };
       });
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
@@ -390,7 +359,7 @@ export class AdminsService {
     }
     const existing = await this.prisma.adminUser.findFirst({
       where: { id, role: 'ADMIN' },
-      select: { id: true, username: true, email: true },
+      select: { id: true, fullName: true, email: true },
     });
     if (!existing) throw new NotFoundException('Admin account not found');
     const passwordHash = await this.auth.hashPassword(dto.password);
@@ -410,7 +379,7 @@ export class AdminsService {
           action: 'ADMIN_PASSWORD_RESET',
           targetType: 'admin',
           targetId: id,
-          summary: `Reset password for admin account "${existing.email ?? existing.username}" and revoked active sessions`,
+          summary: `Reset password for admin account "${existing.email ?? existing.fullName ?? existing.id}" and revoked active sessions`,
         },
         tx,
       );

@@ -14,7 +14,7 @@ if (!url) {
   process.exit(1);
 }
 
-const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 30_000 });
 await client.connect();
 try {
   const encoding = (await client.query('SHOW server_encoding')).rows[0].server_encoding;

@@ -19,6 +19,7 @@ import { ApiTags } from '@nestjs/swagger';
 import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
+  IsEmail,
   IsInt,
   IsOptional,
   IsString,
@@ -38,7 +39,10 @@ import {
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import { AdminsController, AdminsService } from './admins.controller.js';
 
-const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,50}$/;
+const trimLower = () =>
+  Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  );
 
 const emptyToNull = () =>
   Transform(({ value }: { value: unknown }) =>
@@ -51,19 +55,20 @@ class ListStaffQuery {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20;
 }
 
-/** No role field allowed — staff creation always produces role = STAFF. */
+/** No role or username field allowed — staff creation always produces role = STAFF with unique email. */
 class CreateStaffDto {
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
   @IsString()
   @Length(1, 120)
-  @Matches(/\S/, { message: 'Full name is required.' })
+  @Matches(/\S/, { message: 'Name is required.' })
   fullName: string;
 
-  @IsString()
-  @Matches(USERNAME_PATTERN, {
-    message:
-      'Username must be 3-50 characters using letters, numbers, dots, hyphens or underscores.',
-  })
-  username: string;
+  @trimLower()
+  @IsEmail({}, { message: 'Please enter a valid email address.' })
+  @MaxLength(160)
+  email: string;
 
   @IsOptional()
   @emptyToNull()
@@ -81,21 +86,22 @@ class CreateStaffDto {
   @IsOptional() @IsBoolean() active?: boolean;
 }
 
-/** No role or password field allowed here — prevents privilege escalation. */
+/** No role, username, or password field allowed here — prevents privilege escalation. */
 class UpdateStaffDto {
   @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
   @IsString()
   @Length(1, 120)
-  @Matches(/\S/, { message: 'Full name is required.' })
+  @Matches(/\S/, { message: 'Name is required.' })
   fullName?: string;
 
   @IsOptional()
-  @IsString()
-  @Matches(USERNAME_PATTERN, {
-    message:
-      'Username must be 3-50 characters using letters, numbers, dots, hyphens or underscores.',
-  })
-  username?: string;
+  @trimLower()
+  @IsEmail({}, { message: 'Please enter a valid email address.' })
+  @MaxLength(160)
+  email?: string;
 
   @IsOptional()
   @emptyToNull()
@@ -115,7 +121,6 @@ class ResetStaffPasswordDto {
 
 const STAFF_SELECT = {
   id: true,
-  username: true,
   fullName: true,
   email: true,
   mobile: true,
@@ -143,7 +148,7 @@ export class StaffService {
         ? {
             OR: [
               { fullName: { contains: q, mode: 'insensitive' as const } },
-              { username: { contains: q, mode: 'insensitive' as const } },
+              { email: { contains: q, mode: 'insensitive' as const } },
               { mobile: { contains: q } },
             ],
           }
@@ -157,7 +162,7 @@ export class StaffService {
           ? []
           : await this.prisma.adminUser.findMany({
               where,
-              orderBy: [{ createdAt: 'desc' }, { username: 'asc' }],
+              orderBy: [{ createdAt: 'desc' }, { email: 'asc' }],
               skip,
               take: query.pageSize,
               select: STAFF_SELECT,
@@ -167,7 +172,7 @@ export class StaffService {
     return {
       data: rows.map(({ _count, ...u }) => ({
         ...u,
-        fullName: u.fullName ?? u.username,
+        fullName: u.fullName ?? u.email ?? 'Staff',
         receiptCount: _count.createdReceipts,
       })),
       total,
@@ -223,7 +228,7 @@ export class StaffService {
     const { _count, ...rest } = staff;
     return {
       ...rest,
-      fullName: rest.fullName ?? rest.username,
+      fullName: rest.fullName ?? rest.email ?? 'Staff',
       receiptCount: _count.createdReceipts,
       receipts,
       activity,
@@ -234,16 +239,25 @@ export class StaffService {
     if (dto.password !== dto.confirmPassword) {
       throw new BadRequestException('Passwords do not match.');
     }
-    const username = dto.username.trim().toLowerCase();
+    const email = dto.email.trim().toLowerCase();
     const fullName = dto.fullName.trim();
     const mobile = dto.mobile ? normalizeInternationalPhone(dto.mobile) : null;
     const passwordHash = await this.auth.hashPassword(dto.password);
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const duplicateEmail = await tx.adminUser.findFirst({
+          where: { email: { equals: email, mode: 'insensitive' } },
+          select: { id: true },
+        });
+        if (duplicateEmail) {
+          throw new ConflictException(
+            'An account with this email address already exists.',
+          );
+        }
         const created = await tx.adminUser.create({
           data: {
-            username,
             fullName,
+            email,
             mobile,
             passwordHash,
             role: 'STAFF',
@@ -257,20 +271,22 @@ export class StaffService {
             action: 'STAFF_CREATED',
             targetType: 'staff',
             targetId: created.id,
-            summary: `Created staff account "${created.username}" (${fullName})`,
+            summary: `Created staff account "${created.email ?? fullName}" (${fullName})`,
           },
           tx,
         );
         const { _count, ...rest } = created;
         return {
           ...rest,
-          fullName: rest.fullName ?? rest.username,
+          fullName: rest.fullName ?? rest.email ?? 'Staff',
           receiptCount: _count.createdReceipts,
         };
       });
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
-        throw new ConflictException('Username is already taken.');
+        throw new ConflictException(
+          'An account with this email address already exists.',
+        );
       }
       throw e;
     }
@@ -288,15 +304,29 @@ export class StaffService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const nextEmail =
+          dto.email !== undefined ? dto.email.trim().toLowerCase() : undefined;
+        if (nextEmail !== undefined) {
+          const duplicateEmail = await tx.adminUser.findFirst({
+            where: {
+              id: { not: id },
+              email: { equals: nextEmail, mode: 'insensitive' },
+            },
+            select: { id: true },
+          });
+          if (duplicateEmail) {
+            throw new ConflictException(
+              'An account with this email address already exists.',
+            );
+          }
+        }
         const updated = await tx.adminUser.update({
           where: { id },
           data: {
             ...(dto.fullName !== undefined
               ? { fullName: dto.fullName.trim() }
               : {}),
-            ...(dto.username !== undefined
-              ? { username: dto.username.trim().toLowerCase() }
-              : {}),
+            ...(nextEmail !== undefined ? { email: nextEmail } : {}),
             ...(dto.mobile !== undefined
               ? {
                   mobile: dto.mobile
@@ -313,20 +343,22 @@ export class StaffService {
             action: 'STAFF_UPDATED',
             targetType: 'staff',
             targetId: updated.id,
-            summary: `Updated staff account "${updated.username}"`,
+            summary: `Updated staff account "${updated.email ?? updated.fullName ?? updated.id}"`,
           },
           tx,
         );
         const { _count, ...rest } = updated;
         return {
           ...rest,
-          fullName: rest.fullName ?? rest.username,
+          fullName: rest.fullName ?? rest.email ?? 'Staff',
           receiptCount: _count.createdReceipts,
         };
       });
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
-        throw new ConflictException('Username is already taken.');
+        throw new ConflictException(
+          'An account with this email address already exists.',
+        );
       }
       throw e;
     }
@@ -355,6 +387,7 @@ export class StaffService {
           data: { revokedAt: new Date() },
         });
       }
+      const label = updated.email ?? updated.fullName ?? updated.id;
       await this.audit.record(
         {
           actor,
@@ -362,15 +395,15 @@ export class StaffService {
           targetType: 'staff',
           targetId: id,
           summary: active
-            ? `Activated staff account "${updated.username}"`
-            : `Deactivated staff account "${updated.username}" and revoked active sessions`,
+            ? `Activated staff account "${label}"`
+            : `Deactivated staff account "${label}" and revoked active sessions`,
         },
         tx,
       );
       const { _count, ...rest } = updated;
       return {
         ...rest,
-        fullName: rest.fullName ?? rest.username,
+        fullName: rest.fullName ?? rest.email ?? 'Staff',
         receiptCount: _count.createdReceipts,
       };
     });
@@ -406,7 +439,7 @@ export class StaffService {
           action: 'STAFF_PASSWORD_RESET',
           targetType: 'staff',
           targetId: id,
-          summary: `Reset password for staff account "${existing.username}" and revoked active sessions`,
+          summary: `Reset password for staff account "${existing.email ?? existing.fullName ?? existing.id}" and revoked active sessions`,
         },
         tx,
       );

@@ -182,24 +182,31 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     await agent
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: TEST_ADMIN.username, password: 'WrongPassword!' })
+      .send({ email: TEST_ADMIN.email, password: 'WrongPassword!' })
       .expect(401);
     await agent
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: 'nonexistent', password: TEST_ADMIN.password })
+      .send({ email: 'nonexistent@test.local', password: TEST_ADMIN.password })
       .expect(401);
+    // Old username/identifier payload is rejected.
+    await agent
+      .post('/api/v1/auth/login')
+      .set(CSRF)
+      .send({ identifier: TEST_ADMIN.email, password: TEST_ADMIN.password })
+      .expect(400);
 
     const loggedIn = await agent
       .post('/api/v1/auth/login')
       .set(CSRF)
-      .send({ identifier: TEST_ADMIN.email, password: TEST_ADMIN.password })
+      .send({ email: TEST_ADMIN.email.toUpperCase(), password: TEST_ADMIN.password })
       .expect(200);
     expect(loggedIn.body).toMatchObject({
-      username: TEST_ADMIN.username,
       email: TEST_ADMIN.email,
+      fullName: TEST_ADMIN.fullName,
       role: 'ADMIN',
     });
+    expect('username' in loggedIn.body).toBe(false);
     const setCookies = loggedIn.headers['set-cookie'] as unknown as string[];
     expect(setCookies.some((c) => c.includes('HttpOnly') && c.startsWith('bnb_access='))).toBe(true);
     expect(setCookies.some((c) => c.includes('HttpOnly') && c.startsWith('bnb_refresh='))).toBe(true);
@@ -211,7 +218,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
     const expiredToken = jwt.sign(
       {
         sub: loggedIn.body.id,
-        username: TEST_ADMIN.username,
+        email: TEST_ADMIN.email,
         role: 'ADMIN',
         sid: '00000000-0000-4000-8000-000000000000',
         typ: 'access',
@@ -594,7 +601,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .set(CSRF)
       .send({
         fullName: 'Dash Count Staff',
-        username: 'dashcount.staff',
+        email: 'dashcount.staff@test.local',
         password: 'DashStaffPassword123!',
         confirmPassword: 'DashStaffPassword123!',
         active: true,

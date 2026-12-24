@@ -86,7 +86,7 @@ enum MemberIdYearMode {
 
 model AdminUser {
   id              String         @id @default(uuid()) @db.Uuid
-  username        String         @unique @db.VarChar(80)
+  username        String?        @unique @db.VarChar(80)
   fullName        String?        @map("full_name") @db.VarChar(120)
   email           String?        @unique @db.VarChar(160)
   mobile          String?        @db.VarChar(20)
@@ -399,8 +399,8 @@ model ReceiptItem {
   receiptId       String        @map("receipt_id") @db.Uuid
   receipt         Receipt       @relation(fields: [receiptId], references: [id], onDelete: Restrict)
   lineNo          Int           @map("line_no") @db.SmallInt
-  catalogueItemId String        @map("catalogue_item_id") @db.Uuid
-  catalogueItem   CatalogueItem @relation(fields: [catalogueItemId], references: [id], onDelete: Restrict)
+  catalogueItemId  String?        @map("catalogue_item_id") @db.Uuid
+  catalogueItem    CatalogueItem? @relation(fields: [catalogueItemId], references: [id], onDelete: Restrict)
   // Snapshot of the catalogue item at issue time.
   name             String        @db.VarChar(120)
   sacCode          String?       @map("sac_code") @db.VarChar(8)
