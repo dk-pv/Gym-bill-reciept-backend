@@ -142,6 +142,16 @@ class ListMembersQuery {
         : value,
   )
   @IsBoolean()
+  expiringSoon?: boolean;
+  @IsOptional()
+  @Transform(({ value }) =>
+    value === 'true' || value === true
+      ? true
+      : value === 'false' || value === false
+        ? false
+        : value,
+  )
+  @IsBoolean()
   includeArchived?: boolean;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page = 1;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(50) pageSize = 20;
@@ -187,12 +197,24 @@ export class MembersService {
 
   async list(query: ListMembersQuery) {
     const q = query.q?.trim();
+    const todayDate = query.expiringSoon
+      ? new Date(`${istDate(new Date())}T00:00:00.000Z`)
+      : null;
+    const soonDate = todayDate
+      ? new Date(todayDate.getTime() + 7 * 86_400_000)
+      : null;
+
     const where: Prisma.MemberWhereInput = {
-      ...(query.status
-        ? { status: query.status }
-        : query.includeArchived
-          ? {}
-          : { status: { not: 'ARCHIVED' } }),
+      ...(query.expiringSoon
+        ? {
+            status: 'ACTIVE',
+            membershipExpiryDate: { gte: todayDate!, lte: soonDate! },
+          }
+        : query.status
+          ? { status: query.status }
+          : query.includeArchived
+            ? {}
+            : { status: { not: 'ARCHIVED' } }),
       ...(query.membershipPlanId
         ? { membershipPlanId: query.membershipPlanId }
         : {}),
@@ -210,7 +232,7 @@ export class MembersService {
             },
           }
         : {}),
-      ...(query.expiryFrom || query.expiryTo
+      ...(!query.expiringSoon && (query.expiryFrom || query.expiryTo)
         ? {
             membershipExpiryDate: {
               gte: query.expiryFrom
@@ -236,6 +258,9 @@ export class MembersService {
     };
 
     const skip = (query.page - 1) * query.pageSize;
+    const orderBy: Prisma.MemberOrderByWithRelationInput[] = query.expiringSoon
+      ? [{ membershipExpiryDate: 'asc' }, { name: 'asc' }]
+      : [{ createdAt: 'desc' }, { name: 'asc' }];
     const { total, data } = await this.prisma.withRetry(async () => {
       const total = await this.prisma.member.count({ where });
       const data =
@@ -243,7 +268,7 @@ export class MembersService {
           ? []
           : await this.prisma.member.findMany({
               where,
-              orderBy: [{ createdAt: 'desc' }, { name: 'asc' }],
+              orderBy,
               skip,
               take: query.pageSize,
               include: {

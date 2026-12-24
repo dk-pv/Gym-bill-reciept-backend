@@ -4,6 +4,8 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import type TestAgent from 'supertest/lib/agent.js';
 import pg from 'pg';
 import request from 'supertest';
+import { vi } from 'vitest';
+import { AuditService } from '../src/audit/audit.module.js';
 import {
   DB_NOT_SET_UP,
   DB_UNREACHABLE,
@@ -35,6 +37,7 @@ describe('Billing (e2e)', () => {
   let prisma: PrismaService;
   let monthly: { id: string };
   let towel: { id: string };
+  let defaultMember: { id: string; memberCode: string };
 
   const putSettings = (overrides: Record<string, unknown> = {}) =>
     agent
@@ -82,6 +85,7 @@ describe('Billing (e2e)', () => {
       .parse(binary)
       .expect(200);
   const simpleReceipt = (extra: Record<string, unknown> = {}) => ({
+    memberId: defaultMember.id,
     memberName: 'Asha Menon',
     memberCode: 'M-001',
     memberPhone: '9812345678',
@@ -101,6 +105,17 @@ describe('Billing (e2e)', () => {
     agent = await adminClient(app);
     // As the migration left them, before the tests replace them with test details.
     seeded = await prisma.gymSettings.findUnique({ where: { id: 1 } });
+    defaultMember = (
+      await agent
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({
+          memberCode: 'REC-TEST-001',
+          name: 'Asha Menon',
+          mobile: '+91 9812345678',
+        })
+        .expect(201)
+    ).body;
     monthly = await addItem({
       name: 'Monthly membership',
       price: '1500',
@@ -365,7 +380,37 @@ describe('Billing (e2e)', () => {
         }),
       ).expect(400);
       await issue(simpleReceipt({ membershipStart: '2026-02-30' })).expect(400);
-      await issue(simpleReceipt({ items: [] })).expect(400);
+      const noMember = await issue(
+        simpleReceipt({ memberId: undefined }),
+      ).expect(400);
+      expect(String(noMember.body.message)).toContain(
+        'Please select a member before creating a receipt.',
+      );
+      const noItems = await issue(simpleReceipt({ items: [] })).expect(400);
+      expect(String(noItems.body.message)).toContain(
+        'Please add at least one plan or product to the receipt.',
+      );
+      const zeroAfterDiscount = await issue(
+        simpleReceipt({ discount: '1500' }),
+      ).expect(400);
+      expect(String(zeroAfterDiscount.body.message)).toContain(
+        'Please add at least one plan or product to the receipt.',
+      );
+      const freeItem = await addItem({ name: 'Free Promo Item', price: '0' });
+      try {
+        const zeroItem = await issue(
+          simpleReceipt({ items: [{ catalogueItemId: freeItem.id, quantity: 1 }] }),
+        ).expect(400);
+        expect(String(zeroItem.body.message)).toContain(
+          'Please add at least one plan or product to the receipt.',
+        );
+      } finally {
+        await agent
+          .patch(`/api/v1/catalogue/${freeItem.id}`)
+          .set(CSRF)
+          .send({ active: false })
+          .expect(200);
+      }
       await issue(
         simpleReceipt({
           items: [
@@ -427,14 +472,16 @@ describe('Billing (e2e)', () => {
       expect(seq(next.body.receiptNumber)).toBe(seq(ok.body.receiptNumber) + 1);
     });
 
-    it('computes cash change and a 100% discount', async () => {
+    it('computes cash change and refuses a 100% zero-total discount', async () => {
       const change = await issue(
         simpleReceipt({ amountReceived: '2000' }),
       ).expect(201);
       expect(change.body.changeDue).toBe('500');
       expect(change.body.showPaymentDetails).toBe(true);
-      const free = await issue(simpleReceipt({ discount: '1500' })).expect(201);
-      expect(free.body.total).toBe('0');
+      const free = await issue(simpleReceipt({ discount: '1500' })).expect(400);
+      expect(String(free.body.message)).toContain(
+        'Please add at least one plan or product to the receipt.',
+      );
     });
 
     it('validates and stores Card, UPI, and showPaymentDetails dynamically', async () => {
@@ -622,13 +669,21 @@ describe('Billing (e2e)', () => {
       expect(saved.body.createdByAdminId).toEqual(expect.any(String));
     });
 
-    it('supports product-only Walk-in receipts without member registration', async () => {
+    it('requires a registered member for product-only receipts', async () => {
+      const refused = await issue({
+        items: [{ catalogueItemId: towel.id, quantity: 2 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      expect(refused.body.message).toEqual([
+        'Please select a member before creating a receipt.',
+      ]);
       const saved = await issue({
+        memberId: defaultMember.id,
         items: [{ catalogueItemId: towel.id, quantity: 2 }],
         paymentMethod: 'CASH',
       }).expect(201);
-      expect(saved.body.memberName).toBe('Walk-in');
-      expect(saved.body.memberId).toBeNull();
+      expect(saved.body.memberId).toBe(defaultMember.id);
+      expect(saved.body.memberName).toBe('Asha Menon');
       expect(saved.body.total).toBe('199');
     });
   });
@@ -790,6 +845,183 @@ describe('Billing (e2e)', () => {
         .expect(200);
       await agent.get('/api/v1/sheets/status').expect(404);
       await agent.post('/api/v1/sheets/retry').set(CSRF).expect(404);
+    });
+  });
+
+  describe('hard delete', () => {
+    it('rejects blank deletion reasons and deletes receipts atomically with minimal audit logging', async () => {
+      const r = (
+        await issue(simpleReceipt({ memberName: 'Confidential Delete Member' })).expect(201)
+      ).body;
+      // Add a legacy sheet_sync row to confirm dependent records are cleaned up too.
+      await prisma.sheetSync.create({ data: { receiptId: r.id } });
+
+      // Empty and whitespace-only reasons are refused.
+      await agent
+        .delete(`/api/v1/receipts/${r.id}`)
+        .set(CSRF)
+        .send({ reason: '' })
+        .expect(400);
+      await agent
+        .delete(`/api/v1/receipts/${r.id}`)
+        .set(CSRF)
+        .send({ reason: '    ' })
+        .expect(400);
+
+      const beforeDash = (
+        await agent.get('/api/v1/admin/dashboard').expect(200)
+      ).body as { totalReceipts: number };
+
+      // Concurrent duplicate deletions: exactly one succeeds (200), the other returns 404.
+      const results = await Promise.all([
+        agent
+          .delete(`/api/v1/receipts/${r.id}`)
+          .set(CSRF)
+          .send({ reason: '  Duplicate entry  ' }),
+        agent
+          .delete(`/api/v1/receipts/${r.id}`)
+          .set(CSRF)
+          .send({ reason: '  Duplicate entry  ' }),
+      ]);
+      expect(results.map((x) => x.status).sort((a, b) => a - b)).toEqual([
+        200, 404,
+      ]);
+
+      // Receipt, line items, and legacy sheet_sync rows are permanently gone.
+      expect(await prisma.receipt.findUnique({ where: { id: r.id } })).toBeNull();
+      expect(
+        await prisma.receiptItem.count({ where: { receiptId: r.id } }),
+      ).toBe(0);
+      expect(
+        await prisma.sheetSync.findUnique({ where: { receiptId: r.id } }),
+      ).toBeNull();
+      await agent.get(`/api/v1/receipts/${r.id}`).expect(404);
+      const search = await agent
+        .get('/api/v1/admin/receipts')
+        .query({ q: r.receiptNumber })
+        .expect(200);
+      expect(search.body.total).toBe(0);
+
+      // Dashboard count updates immediately.
+      const afterDash = (
+        await agent.get('/api/v1/admin/dashboard').expect(200)
+      ).body as { totalReceipts: number };
+      expect(afterDash.totalReceipts).toBe(beforeDash.totalReceipts - 1);
+
+      // Exactly one minimal RECEIPT_DELETED audit event without line items or member contents.
+      const logs = await prisma.auditLog.findMany({
+        where: { action: 'RECEIPT_DELETED', targetId: r.id },
+      });
+      expect(logs).toHaveLength(1);
+      expect(logs[0].actorRole).toBe('ADMIN');
+      expect(logs[0].metadata).toMatchObject({
+        receiptNumber: r.receiptNumber,
+        amount: r.total,
+        reason: 'Duplicate entry',
+      });
+      const meta = logs[0].metadata as Record<string, unknown>;
+      expect(typeof meta.deletedAtIst).toBe('string');
+      expect(String(meta.deletedAtIst)).toMatch(/IST$/);
+      const serialized = JSON.stringify({
+        summary: logs[0].summary,
+        metadata: logs[0].metadata,
+      });
+      expect(serialized).not.toContain('Confidential Delete Member');
+      expect(serialized).not.toContain(r.items[0].name);
+
+      // Deleted receipt number is never reused.
+      const seqOf = (num: string) => Number(num.split('/').pop());
+      const next = (await issue(simpleReceipt()).expect(201)).body;
+      expect(seqOf(next.receiptNumber)).toBeGreaterThan(seqOf(r.receiptNumber));
+    });
+
+    it('rolls back cleanly on failure and preserves members, membership history, and replacement receipts', async () => {
+      const member = (
+        await agent
+          .post('/api/v1/members')
+          .set(CSRF)
+          .send({
+            memberCode: 'HDEL-0001',
+            name: 'Keep Safe Member',
+            mobile: '+91 9876543999',
+          })
+          .expect(201)
+      ).body as { id: string };
+
+      const original = (
+        await issue(
+          simpleReceipt({
+            memberId: member.id,
+            memberName: 'Keep Safe Member',
+            membershipStart: '2026-12-01',
+            membershipEnd: '2026-12-31',
+          }),
+        ).expect(201)
+      ).body;
+
+      // Force audit failure inside the transaction -> entire deletion must roll back.
+      const auditSvc = app.get(AuditService);
+      const spy = vi
+        .spyOn(auditSvc, 'record')
+        .mockRejectedValueOnce(new Error('Simulated audit failure'));
+      try {
+        await agent
+          .delete(`/api/v1/receipts/${original.id}`)
+          .set(CSRF)
+          .send({ reason: 'Rollback test' })
+          .expect(500);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(
+        await prisma.receipt.findUnique({ where: { id: original.id } }),
+      ).not.toBeNull();
+      expect(
+        await prisma.receiptItem.count({ where: { receiptId: original.id } }),
+      ).toBe(original.items.length);
+      expect(
+        await prisma.membershipHistory.count({
+          where: { receiptId: original.id },
+        }),
+      ).toBe(1);
+
+      // Reissue original -> delete original -> member, membership history, and replacement stay intact.
+      const replacement = (
+        await reissue(original.id, {
+          ...simpleReceipt({
+            memberId: member.id,
+            memberName: 'Keep Safe Member',
+            membershipStart: '2026-12-01',
+            membershipEnd: '2026-12-31',
+          }),
+          reason: 'Corrected entry',
+        }).expect(201)
+      ).body;
+
+      await agent
+        .delete(`/api/v1/receipts/${original.id}`)
+        .set(CSRF)
+        .send({ reason: 'Remove superseded receipt' })
+        .expect(200);
+
+      expect(
+        await prisma.receipt.findUnique({ where: { id: original.id } }),
+      ).toBeNull();
+      expect(
+        await prisma.member.findUnique({ where: { id: member.id } }),
+      ).not.toBeNull();
+      const historyRows = await prisma.membershipHistory.findMany({
+        where: { memberId: member.id },
+      });
+      expect(historyRows.length).toBe(2);
+      expect(historyRows.some((h) => h.receiptId === null)).toBe(true);
+      const keptReplacement = await prisma.receipt.findUnique({
+        where: { id: replacement.id },
+        include: { items: true },
+      });
+      expect(keptReplacement).not.toBeNull();
+      expect(keptReplacement?.reissuedFromId).toBeNull();
+      expect(keptReplacement?.items.length).toBe(replacement.items.length);
     });
   });
 

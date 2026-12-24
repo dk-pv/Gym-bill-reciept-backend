@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   HttpCode,
@@ -21,6 +22,7 @@ import { PdfFormat, renderReceiptPdf } from './receipt-pdf.js';
 import { FontsController } from './receipt-fonts.js';
 import {
   CreateReceiptDto,
+  DeleteReceiptDto,
   ListReceiptsQuery,
   QuoteReceiptDto,
   ReissueReceiptDto,
@@ -111,7 +113,7 @@ export class ReceiptsController {
     });
   }
 
-  /** Voids an issued receipt. Receipts are never deleted or edited. */
+  /** Voids an issued receipt. Preserved for API compatibility. */
   @Post(':id/void')
   @Roles('ADMIN')
   @HttpCode(200)
@@ -122,6 +124,19 @@ export class ReceiptsController {
     @Req() req: AuthenticatedRequest,
   ) {
     return this.receipts.void(id, dto.reason, client, req.admin);
+  }
+
+  /** Permanently deletes a receipt and its line items inside an atomic transaction. ADMIN only. */
+  @Delete(':id')
+  @Roles('ADMIN')
+  @HttpCode(200)
+  remove(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: DeleteReceiptDto,
+    @Ip() client: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.receipts.hardDelete(id, dto.reason, client, req.admin!);
   }
 
   /** Corrects a receipt: voids it (if still issued) and issues its replacement atomically. */

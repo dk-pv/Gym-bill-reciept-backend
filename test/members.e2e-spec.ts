@@ -642,6 +642,17 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     const monthly = (await admin.get('/api/v1/plans').expect(200)).body.find(
       (p: { planCode: string }) => p.planCode === 'MONTHLY',
     );
+    const paperMember = (
+      await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({
+          memberCode: 'PW-0001',
+          name: 'Paper Width Member',
+          mobile: '+91 9800000099',
+        })
+        .expect(201)
+    ).body as { id: string };
     const mm = 72 / 25.4;
 
     const createAtCurrentWidth = async (name: string) => {
@@ -656,6 +667,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
           .set(CSRF)
           .set('Idempotency-Key', key())
           .send({
+            memberId: paperMember.id,
             memberName: name,
             membershipType: 'Monthly',
             items: [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
@@ -955,15 +967,53 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       };
     };
 
-    // 1. Product-only Walk-in receipt (Staff).
-    const walkInProducts = await issueWith(staff, [
-      { catalogueItemId: bottle.id, quantity: 1 },
-      { catalogueItemId: cap.id, quantity: 1 },
-      { catalogueItemId: tshirt.id, quantity: 1 },
-    ]);
-    expect(walkInProducts.memberName).toBe('Walk-in');
-    expect(walkInProducts.total).toBe('1300');
-    expect(walkInProducts.createdByUsername).toBe('billingstaff');
+    // 1. Missing memberId rejected with mandatory message.
+    const qProducts = await staff
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({
+        items: [
+          { catalogueItemId: bottle.id, quantity: 1 },
+          { catalogueItemId: cap.id, quantity: 1 },
+          { catalogueItemId: tshirt.id, quantity: 1 },
+        ],
+      })
+      .expect(200);
+    const noMemberRes = await staff
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        items: [
+          { catalogueItemId: bottle.id, quantity: 1 },
+          { catalogueItemId: cap.id, quantity: 1 },
+          { catalogueItemId: tshirt.id, quantity: 1 },
+        ],
+        paymentMethod: 'CASH',
+        quoteHash: qProducts.body.quoteHash,
+      })
+      .expect(400);
+    expect(String(noMemberRes.body.message)).toContain(
+      'Please select a member before creating a receipt.',
+    );
+
+    // 1b. Product-only receipt for a registered member (Staff).
+    const memberProducts = await issueWith(
+      staff,
+      [
+        { catalogueItemId: bottle.id, quantity: 1 },
+        { catalogueItemId: cap.id, quantity: 1 },
+        { catalogueItemId: tshirt.id, quantity: 1 },
+      ],
+      {
+        memberId: createdMember.id,
+        memberCode: createdMember.memberCode,
+        memberName: createdMember.name,
+      },
+    );
+    expect(memberProducts.memberName).toBe(createdMember.name);
+    expect(memberProducts.total).toBe('1300');
+    expect(memberProducts.createdByUsername).toBe('billingstaff');
 
     // 2. Membership-only receipt (Staff, linked member) activates plan and records history once.
     const memOnly = await issueWith(
@@ -999,7 +1049,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       await admin.get(`/api/v1/members/${createdMember.id}`).expect(200)
     ).body as { history: Array<unknown>; receipts: Array<unknown> };
     expect(afterProductReceipt.history).toHaveLength(1);
-    expect(afterProductReceipt.receipts).toHaveLength(2);
+    expect(afterProductReceipt.receipts).toHaveLength(3);
 
     // 3. Membership + multiple products (Staff).
     const memAndProducts = await issueWith(
@@ -1009,12 +1059,17 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         { catalogueItemId: bottle.id, quantity: 1 },
         { catalogueItemId: cap.id, quantity: 1 },
       ],
-      { memberName: createdMember.name, membershipType: monthly.name },
+      {
+        memberId: createdMember.id,
+        memberCode: createdMember.memberCode,
+        memberName: createdMember.name,
+        membershipType: monthly.name,
+      },
     );
     expect(memAndProducts.total).toBe('4600');
 
-    // 4. Personal Training only (Staff): 10 sections × ₹650 = ₹6,500 (2 Months, informational only).
-    const ptOnly = await issueWith(
+    // 4. Personal Training + products (Staff): 10 sections × ₹650 + bottle = ₹6,750.
+    const ptAndProducts = await issueWith(
       staff,
       [
         {
@@ -1023,10 +1078,16 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
           ptSections: 10,
           ptDurationMonths: 2,
         },
+        { catalogueItemId: bottle.id, quantity: 1 },
       ],
-      { memberName: createdMember.name, membershipType: pt.name },
+      {
+        memberId: createdMember.id,
+        memberCode: createdMember.memberCode,
+        memberName: createdMember.name,
+        membershipType: pt.name,
+      },
     );
-    expect(ptOnly.total).toBe('6500');
+    expect(ptAndProducts.total).toBe('6750');
 
     // 5. Membership + Personal Training (Staff): ₹20,000 + 10 sections × ₹650 = ₹26,500.
     const memAndPt = await issueWith(
@@ -1041,6 +1102,8 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         },
       ],
       {
+        memberId: createdMember.id,
+        memberCode: createdMember.memberCode,
         memberName: createdMember.name,
         membershipPlanId: annual.id,
         membershipType: 'Annual, Personal Training',

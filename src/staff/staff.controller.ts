@@ -36,6 +36,7 @@ import {
   normalizeInternationalPhone,
 } from '../common/phone.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
+import { AdminsController, AdminsService } from './admins.controller.js';
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,50}$/;
 
@@ -474,7 +475,7 @@ export class StaffController {
 }
 
 @Module({
-  controllers: [StaffController],
-  providers: [StaffService],
+  controllers: [StaffController, AdminsController],
+  providers: [StaffService, AdminsService],
 })
 export class StaffModule {}

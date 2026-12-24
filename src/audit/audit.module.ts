@@ -40,6 +40,7 @@ export type AuditAction =
   | 'RECEIPT_CREATED'
   | 'RECEIPT_REISSUED'
   | 'RECEIPT_VOIDED'
+  | 'RECEIPT_DELETED'
   | 'RECEIPT_DOWNLOADED'
   | 'RECEIPT_PRINTED'
   | 'MEMBER_CREATED'
@@ -47,7 +48,12 @@ export type AuditAction =
   | 'STAFF_UPDATED'
   | 'STAFF_ACTIVATED'
   | 'STAFF_DEACTIVATED'
-  | 'STAFF_PASSWORD_RESET';
+  | 'STAFF_PASSWORD_RESET'
+  | 'ADMIN_CREATED'
+  | 'ADMIN_UPDATED'
+  | 'ADMIN_ACTIVATED'
+  | 'ADMIN_DEACTIVATED'
+  | 'ADMIN_PASSWORD_RESET';
 
 export interface RecordAuditInput {
   actor?: Pick<AuthenticatedAdmin, 'id' | 'username' | 'fullName' | 'role'> | null;

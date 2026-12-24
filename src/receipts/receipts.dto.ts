@@ -61,7 +61,8 @@ export class ReceiptLineDto {
 
 /** Fixed prices and totals are always computed on the server from database records. */
 export class CreateReceiptDto {
-  @IsOptional() @IsUUID() memberId?: string;
+  @IsUUID('all', { message: 'Please select a member before creating a receipt.' })
+  memberId: string;
   @IsOptional() @IsUUID() membershipPlanId?: string;
   @IsOptional()
   @Transform(({ value }: { value: unknown }) =>
@@ -92,8 +93,12 @@ export class CreateReceiptDto {
   @IsISO8601({ strict: true })
   membershipEnd?: string;
 
-  @IsArray()
-  @ArrayMinSize(1)
+  @IsArray({
+    message: 'Please add at least one plan or product to the receipt.',
+  })
+  @ArrayMinSize(1, {
+    message: 'Please add at least one plan or product to the receipt.',
+  })
   @ArrayMaxSize(50)
   @ValidateNested({ each: true })
   @Type(() => ReceiptLineDto)
@@ -139,6 +144,19 @@ export class QuoteReceiptDto extends PickType(CreateReceiptDto, [
 
 export class VoidReceiptDto {
   @IsString() @Length(3, 300) @ReceiptText() reason: string;
+}
+
+export class DeleteReceiptDto {
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' ? value.trim() : value,
+  )
+  @IsString()
+  @Matches(/\S/, { message: 'Deletion reason must not be blank' })
+  @Length(1, 300)
+  @Matches(/^\P{Cc}*$/u, {
+    message: 'Deletion reason must not contain control characters',
+  })
+  reason: string;
 }
 
 /** The corrected receipt plus the reason the original is being voided. */

@@ -115,6 +115,14 @@ const toIssuer = (settings: SettingsWithAssets): Issuer => ({
 });
 
 const COUNTERS = Prisma.raw(`"${DB_SCHEMA}"."receipt_counters"`);
+const RECEIPTS = Prisma.raw(`"${DB_SCHEMA}"."receipts"`);
+const IST_CLOCK = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: true,
+});
 
 /**
  * Catalogue items with dummy prices, for trying the app before the real price list exists.
@@ -194,6 +202,16 @@ export class ReceiptsService {
     const requestHash = stableHash({ operation: reissue ?? 'create', dto });
     const previous = await this.findReplay(idempotencyKey, requestHash);
     if (previous) return previous;
+    if (!dto.memberId?.trim()) {
+      throw new BadRequestException(
+        'Please select a member before creating a receipt.',
+      );
+    }
+    if (!dto.items?.length) {
+      throw new BadRequestException(
+        'Please add at least one plan or product to the receipt.',
+      );
+    }
     if (
       dto.membershipStart &&
       dto.membershipEnd &&
@@ -219,23 +237,24 @@ export class ReceiptsService {
               quote,
             });
           }
+          if (calc.total.lte(0)) {
+            throw new BadRequestException(
+              'Please add at least one plan or product to the receipt.',
+            );
+          }
           const payment = this.payment(dto, calc.total);
 
-          let linkedMember: { id: string; status: string; name: string } | null =
-            null;
-          if (dto.memberId) {
-            linkedMember = await tx.member.findUnique({
-              where: { id: dto.memberId },
-              select: { id: true, status: true, name: true },
-            });
-            if (!linkedMember) {
-              throw new BadRequestException('Selected member was not found');
-            }
-            if (linkedMember.status === 'ARCHIVED') {
-              throw new BadRequestException(
-                'Archived members cannot receive receipts until restored',
-              );
-            }
+          const linkedMember = await tx.member.findUnique({
+            where: { id: dto.memberId },
+            select: { id: true, status: true, name: true },
+          });
+          if (!linkedMember) {
+            throw new BadRequestException('Selected member was not found');
+          }
+          if (linkedMember.status === 'ARCHIVED') {
+            throw new BadRequestException(
+              'Archived members cannot receive receipts until restored',
+            );
           }
           let linkedPlan: {
             id: string;
@@ -317,11 +336,10 @@ export class ReceiptsService {
               ),
               financialYear: fy,
               issuedAt,
-              memberId: linkedMember?.id ?? null,
+              memberId: linkedMember.id,
               membershipPlanId: linkedPlan?.id ?? null,
               paperWidthMm: settings.paperWidthMm ?? 100,
-              memberName:
-                dto.memberName?.trim() || linkedMember?.name || 'Walk-in',
+              memberName: dto.memberName?.trim() || linkedMember.name,
               memberCode: dto.memberCode,
               memberPhone: dto.memberPhone
                 ? normalizeInternationalPhone(dto.memberPhone)
@@ -510,6 +528,98 @@ export class ReceiptsService {
     return this.get(id);
   }
 
+  /**
+   * Permanently deletes a receipt, its line items, and any legacy sheet_sync row in one
+   * atomic transaction. Members and membership history rows are preserved (unlinked),
+   * replacement receipts in reissue chains are preserved (unlinked), receipt_counters are
+   * never decremented so receipt numbers are never reused, and a minimal RECEIPT_DELETED
+   * audit record is written in the same transaction without copying receipt line items.
+   */
+  async hardDelete(
+    id: string,
+    rawReason: string,
+    client: string,
+    actor: AuthenticatedAdmin,
+  ): Promise<{ deleted: true; id: string; receiptNumber: string }> {
+    if (actor.role !== 'ADMIN') {
+      throw new ForbiddenException(
+        'Only admins can permanently delete receipts.',
+      );
+    }
+    const reason = rawReason.trim();
+    if (!reason) {
+      throw new BadRequestException('Deletion reason is required');
+    }
+    const deletedAt = new Date();
+    const deletedAtIst = `${istDate(deletedAt)} ${IST_CLOCK.format(deletedAt).toUpperCase()} IST`;
+
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT set_config('gym_billing.allow_receipt_delete', 'on', true)`;
+        const [existing] = await tx.$queryRaw<
+          { id: string; receipt_number: string; total: string }[]
+        >`
+          SELECT "id", "receipt_number", "total"::text AS "total"
+          FROM ${RECEIPTS}
+          WHERE "id" = ${id}::uuid
+          FOR UPDATE`;
+        if (!existing) {
+          throw new NotFoundException('Receipt not found');
+        }
+
+        // Preserve members and membership history while detaching the deleted receipt link.
+        await tx.membershipHistory.updateMany({
+          where: { receiptId: id },
+          data: { receiptId: null },
+        });
+        // Preserve any replacement receipt that referenced this receipt as its reissue source.
+        await tx.receipt.updateMany({
+          where: { reissuedFromId: id },
+          data: { reissuedFromId: null },
+        });
+        // Remove any dependent legacy Sheets outbox row for this receipt.
+        await tx.sheetSync.deleteMany({ where: { receiptId: id } });
+        // Remove all line items, then the receipt record itself.
+        await tx.receiptItem.deleteMany({ where: { receiptId: id } });
+        const removed = await tx.receipt.deleteMany({ where: { id } });
+        if (removed.count !== 1) {
+          throw new NotFoundException('Receipt not found');
+        }
+
+        // Audit only minimal deletion facts (never retain receipt contents or line items).
+        const amount = new Decimal(existing.total).toString();
+        await this.audit.record(
+          {
+            actor,
+            action: 'RECEIPT_DELETED',
+            targetType: 'receipt',
+            targetId: existing.id,
+            summary: `Deleted ${existing.receipt_number} (₹${amount}) — ${reason}`,
+            metadata: {
+              receiptNumber: existing.receipt_number,
+              amount,
+              reason,
+              deletedAtIst,
+            },
+          },
+          tx,
+        );
+
+        return {
+          deleted: true as const,
+          id: existing.id,
+          receiptNumber: existing.receipt_number,
+        };
+      },
+      { maxWait: 10_000, timeout: 20_000 },
+    );
+
+    this.log.log(
+      `Receipt ${result.receiptNumber} (${result.id}) permanently deleted (client ${client})`,
+    );
+    return result;
+  }
+
   async getForUser(id: string, user: AuthenticatedAdmin) {
     const receipt = await this.get(id);
     if (user.role === 'STAFF' && receipt.createdByAdminId !== user.id) {
@@ -675,11 +785,6 @@ export class ReceiptsService {
         ? `${curYear + 1}-01-01`
         : `${curYear}-${pad2(curMonth + 1)}-01`,
     );
-    const lastMonthStart = istDayStart(
-      curMonth === 1
-        ? `${curYear - 1}-12-01`
-        : `${curYear}-${pad2(curMonth - 1)}-01`,
-    );
 
     return this.prisma.withRetry(async () => {
       if (scopedUserId) {
@@ -741,29 +846,34 @@ export class ReceiptsService {
       }
 
       // Sequential count queries keep Neon/pg single-client usage warning-free and avoid loading rows.
+      const todayDate = new Date(`${today}T00:00:00.000Z`);
+      const soonDate = new Date(todayDate.getTime() + 7 * 86_400_000);
       const totalReceipts = await this.prisma.receipt.count({
         where: { status: 'ISSUED' },
       });
       const activeStaff = await this.prisma.adminUser.count({
         where: { role: 'STAFF', active: true },
       });
-      const thisMonthReceipts = await this.prisma.receipt.count({
+      const activeMembers = await this.prisma.member.count({
         where: {
-          status: 'ISSUED',
-          issuedAt: { gte: thisMonthStart, lt: nextMonthStart },
+          status: 'ACTIVE',
+          OR: [
+            { membershipExpiryDate: null },
+            { membershipExpiryDate: { gte: todayDate } },
+          ],
         },
       });
-      const lastMonthReceipts = await this.prisma.receipt.count({
+      const expiringSoon = await this.prisma.member.count({
         where: {
-          status: 'ISSUED',
-          issuedAt: { gte: lastMonthStart, lt: thisMonthStart },
+          status: 'ACTIVE',
+          membershipExpiryDate: { gte: todayDate, lte: soonDate },
         },
       });
       return {
         totalReceipts,
         activeStaff,
-        thisMonthReceipts,
-        lastMonthReceipts,
+        activeMembers,
+        expiringSoon,
       };
     });
   }

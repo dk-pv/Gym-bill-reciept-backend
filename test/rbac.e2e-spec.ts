@@ -1,5 +1,6 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { PrismaService } from '../src/database/prisma.service.js';
+import { AdminsService } from '../src/staff/admins.controller.js';
 import {
   adminClient,
   binary,
@@ -16,6 +17,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
   let originalSettings: Record<string, unknown> | null = null;
   let admin: Awaited<ReturnType<typeof adminClient>>;
   let productId: string;
+  let testMemberId: string;
 
   beforeAll(async () => {
     app = await createApp();
@@ -53,6 +55,16 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .send({ name: 'RBAC Bottle', price: '250', sacCode: '999723' })
       .expect(201);
     productId = product.body.id;
+    const member = await admin
+      .post('/api/v1/members')
+      .set(CSRF)
+      .send({
+        memberCode: 'RBM-0001',
+        name: 'RBAC Test Member',
+        mobile: '+91 9876500099',
+      })
+      .expect(201);
+    testMemberId = member.body.id;
   });
 
   afterAll(async () => {
@@ -94,6 +106,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .set(CSRF)
       .set('Idempotency-Key', key())
       .send({
+        memberId: testMemberId,
         memberName,
         items: [{ catalogueItemId: productId, quantity: 1 }],
         paymentMethod: 'CASH',
@@ -302,6 +315,63 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       .set(CSRF)
       .send({ reason: 'Not allowed' })
       .expect(403);
+    await staff1
+      .delete(`/api/v1/receipts/${rStaff1.body.id}`)
+      .set(CSRF)
+      .send({ reason: 'Staff cannot hard delete' })
+      .expect(403);
+    await anon
+      .delete(`/api/v1/receipts/${rStaff1.body.id}`)
+      .set(CSRF)
+      .send({ reason: 'Anon cannot hard delete' })
+      .expect(401);
+
+    // Edit & Reissue ownership: STAFF can reissue own receipt, blocked from others; ADMIN can reissue any.
+    const reissueBody = async (agent: ReturnType<typeof client>, reason: string, memberName: string) => {
+      const q = await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [{ catalogueItemId: productId, quantity: 1 }] })
+        .expect(200);
+      return {
+        memberId: testMemberId,
+        memberName,
+        items: [{ catalogueItemId: productId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        quoteHash: q.body.quoteHash,
+        reason,
+      };
+    };
+    await staff1
+      .post(`/api/v1/receipts/${rStaff2.body.id}/reissue`)
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send(await reissueBody(staff1, 'Cross-staff edit attempt', 'Nope'))
+      .expect(403);
+    await staff1
+      .post(`/api/v1/receipts/${rAdmin.body.id}/reissue`)
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send(await reissueBody(staff1, 'Admin receipt edit attempt', 'Nope'))
+      .expect(403);
+    const staffOwnReissue = await staff1
+      .post(`/api/v1/receipts/${rStaff1.body.id}/reissue`)
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send(await reissueBody(staff1, 'Fix spelling', 'Arjun Customer Fixed'))
+      .expect(201);
+    expect(staffOwnReissue.body.createdByAdminId).toBe(s1Res.body.id);
+    expect(staffOwnReissue.body.createdByUsername).toBe('arjun.staff');
+    expect(staffOwnReissue.body.createdByRole).toBe('STAFF');
+    expect(staffOwnReissue.body.reissuedFrom.id).toBe(rStaff1.body.id);
+    const adminStaffReissue = await admin
+      .post(`/api/v1/receipts/${rStaff2.body.id}/reissue`)
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send(await reissueBody(admin, 'Admin correction', 'Priya Customer Fixed'))
+      .expect(201);
+    expect(adminStaffReissue.body.createdByRole).toBe('ADMIN');
+    expect(adminStaffReissue.body.reissuedFrom.id).toBe(rStaff2.body.id);
 
     // Staff1 CAN fetch own PDF & log print/download activity.
     await staff1
@@ -324,8 +394,8 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
     );
 
     const detail = await admin.get(`/api/v1/admin/staff/${s1Res.body.id}`).expect(200);
-    expect(detail.body.receiptCount).toBe(1);
-    expect(detail.body.receipts).toHaveLength(1);
+    expect(detail.body.receiptCount).toBe(2);
+    expect(detail.body.receipts).toHaveLength(2);
     expect(detail.body.activity.length).toBeGreaterThanOrEqual(3);
 
     // 8. Admin cannot escalate staff via PATCH.
@@ -428,6 +498,266 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       const serialized = JSON.stringify(audit.body);
       expect(serialized).not.toContain('ArjunPassword123!');
       expect(serialized).not.toContain('NewArjunPassword456!');
+      expect(serialized).not.toContain('$argon2id$');
+    } finally {
+      await fresh.close();
+    }
+  });
+
+  it('manages admin accounts securely with RBAC, duplicate email checks, last-admin protection, and audit logs', async () => {
+    const fresh = await createApp();
+    try {
+      const freshAdmin = await adminClient(fresh);
+      const anon = client(fresh);
+
+      // 1. Unauthenticated access rejected on all Admin Management endpoints.
+      await anon.get('/api/v1/admin/admins').expect(401);
+      await anon
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({})
+        .expect(401);
+
+      // 2. STAFF access rejected (403) on all Admin Management endpoints.
+      const staff = client(fresh);
+      await staff
+        .post('/api/v1/auth/login')
+        .set(CSRF)
+        .send({ identifier: 'arjun.staff', password: 'NewArjunPassword456!' })
+        .expect(200);
+      await staff.get('/api/v1/admin/admins').expect(403);
+      await staff
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({
+          fullName: 'Unauthorized Admin',
+          email: 'unauth@barnbox.com',
+          mobile: '+91 9876543200',
+          password: 'StrongPassword1!',
+          confirmPassword: 'StrongPassword1!',
+        })
+        .expect(403);
+
+      // 3. Existing admin listed without passwordHash; self-deactivation blocked.
+      const initialList = await freshAdmin.get('/api/v1/admin/admins').expect(200);
+      expect(initialList.body.activeCount).toBe(1);
+      expect(
+        (initialList.body.data as Array<Record<string, unknown>>).every(
+          (a) => !('passwordHash' in a) && a.role === 'ADMIN',
+        ),
+      ).toBe(true);
+      const primaryAdminId = (
+        initialList.body.data as Array<{ id: string; username: string }>
+      ).find((a) => a.username === TEST_ADMIN.username)!.id;
+
+      await freshAdmin
+        .post(`/api/v1/admin/admins/${primaryAdminId}/deactivate`)
+        .set(CSRF)
+        .expect(400);
+      await freshAdmin
+        .patch(`/api/v1/admin/admins/${primaryAdminId}`)
+        .set(CSRF)
+        .send({ active: false })
+        .expect(400);
+
+      // Last active admin protection holds even if invoked with a different actor ID.
+      const adminsSvc = fresh.get(AdminsService);
+      await expect(
+        adminsSvc.setActive(primaryAdminId, false, {
+          id: '00000000-0000-4000-8000-000000000099',
+          username: 'other-admin',
+          fullName: 'Other Admin',
+          email: null,
+          mobile: null,
+          role: 'ADMIN',
+          active: true,
+          lastLoginAt: null,
+          sessionId: '00000000-0000-4000-8000-000000000088',
+        }),
+      ).rejects.toThrow('Cannot deactivate the last active admin account.');
+
+      // 4. Validation: reject weak password, mismatched password, invalid email, missing phone, and role field.
+      await freshAdmin
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({
+          fullName: 'Weak Admin',
+          email: 'weak@barnbox.com',
+          mobile: '+91 9876543211',
+          password: 'password',
+          confirmPassword: 'password',
+        })
+        .expect(400);
+      await freshAdmin
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({
+          fullName: 'Bad Confirm',
+          email: 'badconfirm@barnbox.com',
+          mobile: '+91 9876543211',
+          password: 'StrongPassword1!',
+          confirmPassword: 'DifferentPassword1!',
+        })
+        .expect(400);
+      await freshAdmin
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({
+          fullName: 'Role Escalation',
+          email: 'escalate@barnbox.com',
+          mobile: '+91 9876543211',
+          password: 'StrongPassword1!',
+          confirmPassword: 'StrongPassword1!',
+          role: 'STAFF',
+        })
+        .expect(400);
+
+      // 5. Create a second ADMIN account and verify login by email.
+      const created = await freshAdmin
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({
+          fullName: 'Karthik Owner',
+          email: 'Karthik@BarNBox.com',
+          mobile: '+91 9876500111',
+          password: 'KarthikPassword1!',
+          confirmPassword: 'KarthikPassword1!',
+        })
+        .expect(201);
+      expect(created.body).toMatchObject({
+        fullName: 'Karthik Owner',
+        email: 'karthik@barnbox.com',
+        mobile: '+91 9876500111',
+        role: 'ADMIN',
+        active: true,
+      });
+      expect('passwordHash' in created.body).toBe(false);
+
+      // Duplicate email rejected case-insensitively on create and edit.
+      await freshAdmin
+        .post('/api/v1/admin/admins')
+        .set(CSRF)
+        .send({
+          fullName: 'Duplicate Email',
+          email: 'KARTHIK@barnbox.com',
+          mobile: '+91 9876500222',
+          password: 'KarthikPassword1!',
+          confirmPassword: 'KarthikPassword1!',
+        })
+        .expect(409);
+
+      const secondAdmin = client(fresh);
+      await secondAdmin
+        .post('/api/v1/auth/login')
+        .set(CSRF)
+        .send({ identifier: 'karthik@barnbox.com', password: 'KarthikPassword1!' })
+        .expect(200);
+      await secondAdmin.get('/api/v1/admin/admins').expect(200);
+
+      // 6. Edit admin profile (name, email, phone) + verify duplicate email rejection on edit.
+      await freshAdmin
+        .patch(`/api/v1/admin/admins/${created.body.id}`)
+        .set(CSRF)
+        .send({ email: TEST_ADMIN.email })
+        .expect(409);
+      const updated = await freshAdmin
+        .patch(`/api/v1/admin/admins/${created.body.id}`)
+        .set(CSRF)
+        .send({
+          fullName: 'Karthik R.',
+          email: 'karthik.owner@barnbox.com',
+          mobile: '+971 501234999',
+        })
+        .expect(200);
+      expect(updated.body).toMatchObject({
+        fullName: 'Karthik R.',
+        email: 'karthik.owner@barnbox.com',
+        mobile: '+971 501234999',
+      });
+
+      // Staff blocked from editing / resetting / deactivating admin accounts.
+      await staff
+        .patch(`/api/v1/admin/admins/${created.body.id}`)
+        .set(CSRF)
+        .send({ fullName: 'Hacked' })
+        .expect(403);
+      await staff
+        .post(`/api/v1/admin/admins/${created.body.id}/reset-password`)
+        .set(CSRF)
+        .send({ password: 'StrongPassword2!', confirmPassword: 'StrongPassword2!' })
+        .expect(403);
+      await staff
+        .post(`/api/v1/admin/admins/${created.body.id}/deactivate`)
+        .set(CSRF)
+        .expect(403);
+
+      // 7. Separate password reset revokes active session.
+      await freshAdmin
+        .post(`/api/v1/admin/admins/${created.body.id}/reset-password`)
+        .set(CSRF)
+        .send({
+          password: 'NewKarthikPassword2!',
+          confirmPassword: 'NewKarthikPassword2!',
+        })
+        .expect(200);
+      await secondAdmin.get('/api/v1/auth/me').expect(401);
+
+      // 8. Deactivate & activate second admin (with fresh app instance so login throttle is clean).
+      await freshAdmin
+        .post(`/api/v1/admin/admins/${created.body.id}/deactivate`)
+        .set(CSRF)
+        .expect(200);
+      await freshAdmin
+        .post(`/api/v1/admin/admins/${created.body.id}/activate`)
+        .set(CSRF)
+        .expect(200);
+
+      // Confirm login works with new password on updated email, then deactivate to keep test state clean.
+      const loginApp = await createApp();
+      try {
+        const verifyClient = client(loginApp);
+        await verifyClient
+          .post('/api/v1/auth/login')
+          .set(CSRF)
+          .send({
+            identifier: 'karthik.owner@barnbox.com',
+            password: 'KarthikPassword1!',
+          })
+          .expect(401);
+        await verifyClient
+          .post('/api/v1/auth/login')
+          .set(CSRF)
+          .send({
+            identifier: 'karthik.owner@barnbox.com',
+            password: 'NewKarthikPassword2!',
+          })
+          .expect(200);
+        await freshAdmin
+          .post(`/api/v1/admin/admins/${created.body.id}/deactivate`)
+          .set(CSRF)
+          .expect(200);
+        await verifyClient.get('/api/v1/auth/me').expect(401);
+      } finally {
+        await loginApp.close();
+      }
+
+      // 9. Audit logs record every Admin Management action without leaking secrets.
+      const audit = await freshAdmin.get('/api/v1/admin/audit?pageSize=100').expect(200);
+      const actions = new Set<string>(
+        (audit.body.data as Array<{ action: string }>).map((l) => l.action),
+      );
+      for (const expectedAction of [
+        'ADMIN_CREATED',
+        'ADMIN_UPDATED',
+        'ADMIN_PASSWORD_RESET',
+        'ADMIN_DEACTIVATED',
+        'ADMIN_ACTIVATED',
+      ]) {
+        expect(actions.has(expectedAction)).toBe(true);
+      }
+      const serialized = JSON.stringify(audit.body);
+      expect(serialized).not.toContain('KarthikPassword1!');
+      expect(serialized).not.toContain('NewKarthikPassword2!');
       expect(serialized).not.toContain('$argon2id$');
     } finally {
       await fresh.close();

@@ -21,6 +21,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
   let originalSettings: Record<string, unknown> | null = null;
   let admin: Awaited<ReturnType<typeof adminClient>>;
   let itemId: string;
+  let testMemberId: string;
 
   beforeAll(async () => {
     app = await createApp();
@@ -49,6 +50,16 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .send({ name: 'Admin Test Plan', price: '1500', sacCode: '999723' })
       .expect(201);
     itemId = item.body.id;
+    const testMember = await admin
+      .post('/api/v1/members')
+      .set(CSRF)
+      .send({
+        memberCode: 'ADM-0001',
+        name: 'Admin Test Member',
+        mobile: '+91 9800000001',
+      })
+      .expect(201);
+    testMemberId = testMember.body.id;
   });
 
   afterAll(async () => {
@@ -151,6 +162,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .set(CSRF)
       .set('Idempotency-Key', key())
       .send({
+        memberId: testMemberId,
         memberName: 'Front Desk Member',
         items: [{ catalogueItemId: itemId, quantity: 1 }],
         paymentMethod: 'CASH',
@@ -274,6 +286,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .set(CSRF)
       .set('Idempotency-Key', key())
       .send({
+        memberId: testMemberId,
         memberName: 'History Member 1',
         memberCode: 'H-01',
         items: [{ catalogueItemId: itemId, quantity: 1 }],
@@ -325,6 +338,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .set(CSRF)
       .set('Idempotency-Key', key())
       .send({
+        memberId: testMemberId,
         memberName: 'History Member 2',
         memberCode: 'H-02',
         items: [{ catalogueItemId: itemId, quantity: 1 }],
@@ -411,16 +425,15 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
         ).toBe(true);
       });
 
-    // Dashboard summary returns accurate DB counts: totalReceipts, activeStaff, thisMonthReceipts, lastMonthReceipts.
+    // Dashboard summary returns accurate DB counts: totalReceipts, activeStaff, activeMembers, expiringSoon.
     const dash = await admin.get('/api/v1/admin/dashboard').expect(200);
     expect(dash.body).toEqual({
       totalReceipts: expect.any(Number),
       activeStaff: expect.any(Number),
-      thisMonthReceipts: expect.any(Number),
-      lastMonthReceipts: expect.any(Number),
+      activeMembers: expect.any(Number),
+      expiringSoon: expect.any(Number),
     });
     expect(dash.body.totalReceipts).toBeGreaterThanOrEqual(2);
-    expect(dash.body.thisMonthReceipts).toBeGreaterThanOrEqual(2);
 
     // Partial memberCode search works.
     await admin
@@ -456,6 +469,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .set(CSRF)
       .set('Idempotency-Key', key())
       .send({
+        memberId: testMemberId,
         memberName: 'Plan Filter Member',
         membershipPlanId: autoPlan.body.id,
         items: [{ catalogueItemId: autoPlan.body.catalogueItemId, quantity: 1 }],
@@ -505,6 +519,71 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
         expect(res.body.total).toBe(1);
         expect(res.body.data[0].status).toBe('VOID');
       });
+
+    // Verify Active Members & Expiring Soon IST boundary logic (today..+7 inclusive).
+    const addDays = (ymd: string, days: number) => {
+      const d = new Date(`${ymd}T00:00:00.000Z`);
+      d.setUTCDate(d.getUTCDate() + days);
+      return d.toISOString().slice(0, 10);
+    };
+    const beforeMembersDash = (
+      await admin.get('/api/v1/admin/dashboard').expect(200)
+    ).body as { activeMembers: number; expiringSoon: number };
+
+    const createdMemberIds: string[] = [];
+    const mkMember = async (
+      name: string,
+      expiryOffsetDays: number,
+      status: 'ACTIVE' | 'INACTIVE' | 'EXPIRED' = 'ACTIVE',
+    ) => {
+      const res = await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({
+          name,
+          membershipExpiryDate: addDays(todayIst, expiryOffsetDays),
+          status,
+        })
+        .expect(201);
+      createdMemberIds.push(res.body.id as string);
+      return res.body as { id: string; name: string; membershipExpiryDate: string };
+    };
+
+    try {
+      const expToday = await mkMember('ExpBoundary Today', 0, 'ACTIVE');
+      const expDay7 = await mkMember('ExpBoundary Day7', 7, 'ACTIVE');
+      await mkMember('ExpBoundary Day8', 8, 'ACTIVE');
+      await mkMember('ExpBoundary PastActive', -1, 'ACTIVE');
+      await mkMember('ExpBoundary ExpiredStatus', 2, 'EXPIRED');
+      await mkMember('ExpBoundary Inactive', 3, 'INACTIVE');
+      const expArchived = await mkMember('ExpBoundary Archived', 3, 'ACTIVE');
+      await admin.post(`/api/v1/members/${expArchived.id}/archive`).set(CSRF).expect(200);
+
+      const afterMembersDash = (
+        await admin.get('/api/v1/admin/dashboard').expect(200)
+      ).body as { activeMembers: number; expiringSoon: number };
+      // Active members include today, day7, day8 (3); exclude past expiry, EXPIRED, INACTIVE, ARCHIVED.
+      expect(afterMembersDash.activeMembers).toBe(beforeMembersDash.activeMembers + 3);
+      // Expiring soon includes ONLY today and day7 (2).
+      expect(afterMembersDash.expiringSoon).toBe(beforeMembersDash.expiringSoon + 2);
+
+      // Members expiring-soon list returns matching members sorted nearest expiry first + supports search.
+      const expList = await admin
+        .get('/api/v1/members')
+        .query({ expiringSoon: 'true', q: 'ExpBoundary' })
+        .expect(200);
+      expect(expList.body.total).toBe(2);
+      expect(expList.body.data.map((m: { id: string }) => m.id)).toEqual([
+        expToday.id,
+        expDay7.id,
+      ]);
+    } finally {
+      for (const id of createdMemberIds) {
+        await prisma.member
+          .update({ where: { id }, data: { status: 'ARCHIVED', archivedAt: new Date() } })
+          .catch(() => undefined);
+      }
+    }
 
     // activeStaff counts active STAFF accounts only (never ADMIN or deactivated staff).
     const activeStaffBefore = (
