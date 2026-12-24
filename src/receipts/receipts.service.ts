@@ -578,6 +578,33 @@ export class ReceiptsService {
 
   async list(query: ListReceiptsQuery, viewer?: AuthenticatedAdmin) {
     const q = query.q?.trim();
+    const andClauses: Prisma.ReceiptWhereInput[] = [];
+    if (q) {
+      andClauses.push({
+        OR: [
+          { receiptNumber: { contains: q, mode: 'insensitive' } },
+          { memberName: { contains: q, mode: 'insensitive' } },
+          { memberCode: { contains: q, mode: 'insensitive' } },
+          { memberPhone: { contains: q } },
+        ],
+      });
+    }
+    if (query.membershipPlanId) {
+      andClauses.push({
+        OR: [
+          { membershipPlanId: query.membershipPlanId },
+          {
+            items: {
+              some: {
+                catalogueItem: {
+                  membershipPlan: { id: query.membershipPlanId },
+                },
+              },
+            },
+          },
+        ],
+      });
+    }
     const where: Prisma.ReceiptWhereInput = {
       ...(viewer?.role === 'STAFF' ? { createdByAdminId: viewer.id } : {}),
       status: query.status,
@@ -588,14 +615,7 @@ export class ReceiptsService {
           ? new Date(istDayStart(query.to).getTime() + 86_400_000)
           : undefined,
       },
-      ...(q && {
-        OR: [
-          { receiptNumber: { contains: q, mode: 'insensitive' } },
-          { memberName: { contains: q, mode: 'insensitive' } },
-          { memberCode: { equals: q, mode: 'insensitive' } },
-          { memberPhone: { contains: q } },
-        ],
-      }),
+      ...(andClauses.length ? { AND: andClauses } : {}),
     };
     const skip = (query.page - 1) * query.pageSize;
     // Run sequentially outside a transaction so read pagination never triggers
@@ -647,56 +667,66 @@ export class ReceiptsService {
     const today = istDate(now);
     const todayStart = istDayStart(today);
     const tomorrowStart = new Date(todayStart.getTime() + 86_400_000);
-    const monthStart = istDayStart(`${today.slice(0, 7)}-01`);
-    const todayDate = new Date(`${today}T00:00:00.000Z`);
-    const soonDate = new Date(todayDate.getTime() + 7 * 86_400_000);
-    const receiptScope = scopedUserId ? { createdByAdminId: scopedUserId } : {};
+    const [curYear, curMonth] = today.split('-').map(Number);
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const thisMonthStart = istDayStart(`${curYear}-${pad2(curMonth)}-01`);
+    const nextMonthStart = istDayStart(
+      curMonth === 12
+        ? `${curYear + 1}-01-01`
+        : `${curYear}-${pad2(curMonth + 1)}-01`,
+    );
+    const lastMonthStart = istDayStart(
+      curMonth === 1
+        ? `${curYear - 1}-12-01`
+        : `${curYear}-${pad2(curMonth - 1)}-01`,
+    );
 
     return this.prisma.withRetry(async () => {
-      const todayAgg = await this.prisma.receipt.aggregate({
-        where: {
-          ...receiptScope,
-          status: 'ISSUED',
-          issuedAt: { gte: todayStart, lt: tomorrowStart },
-        },
-        _count: true,
-        _sum: { total: true },
-      });
-      const monthAgg = await this.prisma.receipt.aggregate({
-        where: {
-          ...receiptScope,
-          status: 'ISSUED',
-          issuedAt: { gte: monthStart, lt: tomorrowStart },
-        },
-        _count: true,
-        _sum: { total: true },
-      });
-      const recentReceipts = await this.prisma.receipt.findMany({
-        where: receiptScope,
-        orderBy: { issuedAt: 'desc' },
-        take: scopedUserId ? 20 : 5,
-        select: {
-          id: true,
-          receiptNumber: true,
-          status: true,
-          issuedAt: true,
-          memberName: true,
-          memberCode: true,
-          memberPhone: true,
-          membershipType: true,
-          subtotal: true,
-          discount: true,
-          total: true,
-          paymentMethod: true,
-          createdByAdminId: true,
-          createdByUsername: true,
-          createdByName: true,
-          createdByRole: true,
-          reissuedFrom: { select: { id: true, receiptNumber: true } },
-          reissuedAs: { select: { id: true, receiptNumber: true } },
-        },
-      });
       if (scopedUserId) {
+        const receiptScope = { createdByAdminId: scopedUserId };
+        const todayAgg = await this.prisma.receipt.aggregate({
+          where: {
+            ...receiptScope,
+            status: 'ISSUED',
+            issuedAt: { gte: todayStart, lt: tomorrowStart },
+          },
+          _count: true,
+          _sum: { total: true },
+        });
+        const monthAgg = await this.prisma.receipt.aggregate({
+          where: {
+            ...receiptScope,
+            status: 'ISSUED',
+            issuedAt: { gte: thisMonthStart, lt: nextMonthStart },
+          },
+          _count: true,
+          _sum: { total: true },
+        });
+        const recentReceipts = await this.prisma.receipt.findMany({
+          where: receiptScope,
+          orderBy: { issuedAt: 'desc' },
+          take: 20,
+          select: {
+            id: true,
+            receiptNumber: true,
+            status: true,
+            issuedAt: true,
+            memberName: true,
+            memberCode: true,
+            memberPhone: true,
+            membershipType: true,
+            subtotal: true,
+            discount: true,
+            total: true,
+            paymentMethod: true,
+            createdByAdminId: true,
+            createdByUsername: true,
+            createdByName: true,
+            createdByRole: true,
+            reissuedFrom: { select: { id: true, receiptNumber: true } },
+            reissuedAs: { select: { id: true, receiptNumber: true } },
+          },
+        });
         return {
           today: {
             receiptCount: todayAgg._count,
@@ -709,33 +739,31 @@ export class ReceiptsService {
           recentReceipts,
         };
       }
-      const totalMembers = await this.prisma.member.count({
-        where: { status: { not: 'ARCHIVED' } },
+
+      // Sequential count queries keep Neon/pg single-client usage warning-free and avoid loading rows.
+      const totalReceipts = await this.prisma.receipt.count({
+        where: { status: 'ISSUED' },
       });
-      const activeMembers = await this.prisma.member.count({
-        where: { status: 'ACTIVE' },
+      const activeStaff = await this.prisma.adminUser.count({
+        where: { role: 'STAFF', active: true },
       });
-      const expiringSoon = await this.prisma.member.count({
+      const thisMonthReceipts = await this.prisma.receipt.count({
         where: {
-          status: 'ACTIVE',
-          membershipExpiryDate: { gte: todayDate, lte: soonDate },
+          status: 'ISSUED',
+          issuedAt: { gte: thisMonthStart, lt: nextMonthStart },
+        },
+      });
+      const lastMonthReceipts = await this.prisma.receipt.count({
+        where: {
+          status: 'ISSUED',
+          issuedAt: { gte: lastMonthStart, lt: thisMonthStart },
         },
       });
       return {
-        today: {
-          receiptCount: todayAgg._count,
-          totalAmount: (todayAgg._sum.total ?? new Decimal(0)).toString(),
-        },
-        month: {
-          receiptCount: monthAgg._count,
-          totalAmount: (monthAgg._sum.total ?? new Decimal(0)).toString(),
-        },
-        members: {
-          total: totalMembers,
-          active: activeMembers,
-          expiringSoon,
-        },
-        recentReceipts,
+        totalReceipts,
+        activeStaff,
+        thisMonthReceipts,
+        lastMonthReceipts,
       };
     });
   }

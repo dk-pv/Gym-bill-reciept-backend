@@ -54,16 +54,64 @@ describe('Security without login (e2e)', () => {
     const ok = await api
       .options('/api/v1/receipts')
       .set('Origin', 'http://localhost:3000')
-      .set('Access-Control-Request-Method', 'POST');
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'content-type,idempotency-key,x-csrf-protection');
+    expect(ok.status).toBe(204);
     expect(ok.headers['access-control-allow-origin']).toBe(
       'http://localhost:3000',
     );
     expect(ok.headers['access-control-allow-credentials']).toBe('true');
     const evil = await api
       .options('/api/v1/receipts')
-      .set('Origin', 'https://evil.example')
+      .set('Origin', 'https://evil-preview.vercel.app')
       .set('Access-Control-Request-Method', 'POST');
     expect(evil.headers['access-control-allow-origin']).toBeUndefined();
+    expect(evil.headers['access-control-allow-credentials']).toBeUndefined();
+  });
+
+  it('normalizes comma-separated CORS_ORIGINS case-insensitively and blocks untrusted preview origins', async () => {
+    const prevOrigins = process.env.CORS_ORIGINS;
+    process.env.CORS_ORIGINS =
+      ' https://gym-bill-reciept.vercel.app/ , https://admin.example.com ';
+    let corsApp: NestExpressApplication | undefined;
+    try {
+      corsApp = await createApp();
+      const api = client(corsApp);
+      const preflight = await api
+        .options('/api/v1/receipts')
+        .set('Origin', 'https://GYM-BILL-RECIEPT.vercel.app')
+        .set('Access-Control-Request-Method', 'POST')
+        .set('Access-Control-Request-Headers', 'content-type,idempotency-key,x-csrf-protection')
+        .expect(204);
+      expect(preflight.headers['access-control-allow-origin']).toBe(
+        'https://GYM-BILL-RECIEPT.vercel.app',
+      );
+      expect(preflight.headers['access-control-allow-credentials']).toBe('true');
+
+      const preview = await api
+        .options('/api/v1/receipts')
+        .set('Origin', 'https://gym-bill-reciept-git-preview.vercel.app')
+        .set('Access-Control-Request-Method', 'POST');
+      expect(preview.headers['access-control-allow-origin']).toBeUndefined();
+      expect(preview.headers['access-control-allow-credentials']).toBeUndefined();
+
+      const unauthPost = await api
+        .post('/api/v1/receipts')
+        .set('Origin', 'https://gym-bill-reciept.vercel.app')
+        .set('Content-Type', 'application/json')
+        .set('Idempotency-Key', 'cors-check-12345')
+        .set('x-csrf-protection', '1')
+        .send({})
+        .expect(401);
+      expect(unauthPost.headers['access-control-allow-origin']).toBe(
+        'https://gym-bill-reciept.vercel.app',
+      );
+      expect(unauthPost.headers['access-control-allow-credentials']).toBe('true');
+    } finally {
+      if (corsApp) await corsApp.close();
+      if (prevOrigins === undefined) delete process.env.CORS_ORIGINS;
+      else process.env.CORS_ORIGINS = prevOrigins;
+    }
   });
 
   it('rejects unexpected body fields', async () => {

@@ -43,12 +43,13 @@ import { ReceiptText } from '../receipts/receipt-fonts.js';
 const PLAN_CODE_PATTERN = /^[A-Z0-9][A-Z0-9_-]{1,29}$/;
 
 class CreateMembershipPlanDto {
+  @IsOptional()
   @IsString()
   @Matches(PLAN_CODE_PATTERN, {
     message:
       'planCode must be 2-30 uppercase letters, digits, hyphens or underscores',
   })
-  planCode: string;
+  planCode?: string;
 
   @IsString() @Length(1, 120) @ReceiptText() name: string;
 
@@ -93,9 +94,32 @@ export class PlansService {
     );
   }
 
+  private async generatePlanCode(name: string): Promise<string> {
+    const cleaned = name
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 24);
+    const base =
+      cleaned.length >= 2 ? cleaned : `PLAN_${Date.now().toString(36).toUpperCase()}`;
+    let candidate = base;
+    for (let n = 2; n <= 99; n++) {
+      const exists = await this.prisma.membershipPlan.findUnique({
+        where: { planCode: candidate },
+        select: { id: true },
+      });
+      if (!exists) return candidate;
+      const suffix = `_${n}`;
+      candidate = `${base.slice(0, 30 - suffix.length)}${suffix}`;
+    }
+    return `PLAN_${Date.now().toString(36).toUpperCase()}`.slice(0, 30);
+  }
+
   async create(dto: CreateMembershipPlanDto) {
-    const planCode = dto.planCode.trim().toUpperCase();
     const name = dto.name.trim();
+    const planCode = dto.planCode
+      ? dto.planCode.trim().toUpperCase()
+      : await this.generatePlanCode(name);
     const description = dto.description?.trim() || null;
     if (dto.pricingType === PricingType.FIXED && Number(dto.price) <= 0) {
       throw new BadRequestException('Fixed plans require a price above 0');

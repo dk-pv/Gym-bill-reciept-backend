@@ -27,14 +27,23 @@ export function configureApp(app: NestExpressApplication) {
   app.set('trust proxy', config.trustProxy);
   app.use(cookieParser());
   // Apply CORS and security headers before host validation so browser responses (including
-  // preflights and 421/4xx errors) still carry CORS headers for approved origins.
+  // preflights and 421/4xx errors) still carry CORS headers for approved origins only.
   app.enableCors({
-    origin: config.corsOrigins,
+    origin: (
+      origin: string | undefined,
+      callback: (err: Error | null, allow?: boolean) => void,
+    ) => {
+      // Allow missing Origin (health checks, server-to-server, curl); reject untrusted origins
+      // cleanly so no Access-Control-* headers are emitted for unapproved domains.
+      if (!origin) return callback(null, true);
+      return callback(null, config.isAllowedOrigin(origin));
+    },
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Idempotency-Key', CSRF_HEADER],
     exposedHeaders: ['Content-Disposition'],
     maxAge: 600,
+    optionsSuccessStatus: 204,
   });
   app.use(helmet());
   // Refuse requests for any other host name (DNS rebinding: a website pointing its own

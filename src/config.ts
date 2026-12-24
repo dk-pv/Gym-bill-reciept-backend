@@ -37,10 +37,16 @@ export class AppConfig {
   ).map((h) => h.toLowerCase());
   /** Pooled Neon endpoint; migrations use DATABASE_URL_UNPOOLED via prisma.config.ts. */
   readonly databaseUrl = required('DATABASE_URL');
-  /** Exact browser origins allowed to call the API. */
+  /** Exact browser origins allowed to call the API (trimmed, trailing-slash stripped, lowercased). */
   readonly corsOrigins = list(required('CORS_ORIGINS')).map((o) =>
-    o.replace(/\/$/, ''),
+    o.replace(/\/+$/, '').toLowerCase(),
   );
+
+  /** Strict RFC 6454 exact origin check (scheme + host + optional port). Never allows wildcards. */
+  isAllowedOrigin(origin: string): boolean {
+    const normalized = origin.trim().replace(/\/+$/, '').toLowerCase();
+    return this.corsOrigins.includes(normalized);
+  }
   /** Number of reverse-proxy hops in front of the API (for client IPs and rate limits). */
   readonly trustProxy = Number(process.env.TRUST_PROXY ?? 0);
   /** API docs at /api/docs, only when asked for: they map every open route. */

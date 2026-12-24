@@ -411,26 +411,92 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
         ).toBe(true);
       });
 
-    // Dashboard summary returns IST revenue, counts, and recent receipts.
+    // Dashboard summary returns accurate DB counts: totalReceipts, activeStaff, thisMonthReceipts, lastMonthReceipts.
     const dash = await admin.get('/api/v1/admin/dashboard').expect(200);
-    expect(dash.body).toMatchObject({
-      today: { receiptCount: expect.any(Number), totalAmount: expect.any(String) },
-      month: { receiptCount: expect.any(Number), totalAmount: expect.any(String) },
-      members: {
-        total: expect.any(Number),
-        active: expect.any(Number),
-        expiringSoon: expect.any(Number),
-      },
-      recentReceipts: expect.any(Array),
+    expect(dash.body).toEqual({
+      totalReceipts: expect.any(Number),
+      activeStaff: expect.any(Number),
+      thisMonthReceipts: expect.any(Number),
+      lastMonthReceipts: expect.any(Number),
     });
-    expect(dash.body.today.receiptCount).toBeGreaterThanOrEqual(2);
+    expect(dash.body.totalReceipts).toBeGreaterThanOrEqual(2);
+    expect(dash.body.thisMonthReceipts).toBeGreaterThanOrEqual(2);
 
-    // Void r1 and filter by VOID status.
+    // Partial memberCode search works.
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({ q: 'H-0' })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.data.map((d: { id: string }) => d.id)).toContain(r2.body.id);
+      });
+
+    // Creating a membership plan without planCode auto-generates a unique code.
+    const autoPlan = await admin
+      .post('/api/v1/plans')
+      .set(CSRF)
+      .send({
+        name: 'Auto Code E2E Plan',
+        durationValue: 1,
+        durationUnit: 'MONTHS',
+        pricingType: 'FIXED',
+        price: '1200',
+      })
+      .expect(201);
+    expect(autoPlan.body.planCode).toMatch(/^AUTO_CODE_E2E_PLAN/);
+
+    // membershipPlanId filter returns receipts linked to that plan and excludes unrelated receipts.
+    const qPlan = await admin
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: autoPlan.body.catalogueItemId, quantity: 1 }] })
+      .expect(200);
+    const rPlan = await admin
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberName: 'Plan Filter Member',
+        membershipPlanId: autoPlan.body.id,
+        items: [{ catalogueItemId: autoPlan.body.catalogueItemId, quantity: 1 }],
+        paymentMethod: 'CARD',
+        cardType: 'VISA',
+        cardLastFour: '4242',
+        quoteHash: qPlan.body.quoteHash,
+      })
+      .expect(201);
+    await admin
+      .get('/api/v1/admin/receipts')
+      .query({
+        membershipPlanId: autoPlan.body.id,
+        paymentMethod: 'CARD',
+        q: 'Plan Filter',
+      })
+      .expect(200)
+      .then((res) => {
+        expect(res.body.total).toBe(1);
+        expect(res.body.data[0].id).toBe(rPlan.body.id);
+      });
+    await prisma.membershipPlan.update({
+      where: { id: autoPlan.body.id },
+      data: { active: false, archivedAt: new Date() },
+    });
+    await prisma.catalogueItem.update({
+      where: { id: autoPlan.body.catalogueItemId },
+      data: { active: false },
+    });
+
+    // Void r1 -> totalReceipts decreases by 1, VOID filter returns r1.
+    const beforeVoidTotal = (await admin.get('/api/v1/admin/dashboard').expect(200))
+      .body.totalReceipts as number;
     await admin
       .post(`/api/v1/receipts/${r1.body.id}/void`)
       .set(CSRF)
       .send({ reason: 'Filter regression check' })
       .expect(200);
+    const afterVoidTotal = (await admin.get('/api/v1/admin/dashboard').expect(200))
+      .body.totalReceipts as number;
+    expect(afterVoidTotal).toBe(beforeVoidTotal - 1);
     await admin
       .get('/api/v1/admin/receipts')
       .query({ q: r1.body.receiptNumber, status: 'VOID' })
@@ -439,6 +505,32 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
         expect(res.body.total).toBe(1);
         expect(res.body.data[0].status).toBe('VOID');
       });
+
+    // activeStaff counts active STAFF accounts only (never ADMIN or deactivated staff).
+    const activeStaffBefore = (
+      await admin.get('/api/v1/admin/dashboard').expect(200)
+    ).body.activeStaff as number;
+    const tempStaff = await admin
+      .post('/api/v1/admin/staff')
+      .set(CSRF)
+      .send({
+        fullName: 'Dash Count Staff',
+        username: 'dashcount.staff',
+        password: 'DashStaffPassword123!',
+        confirmPassword: 'DashStaffPassword123!',
+        active: true,
+      })
+      .expect(201);
+    expect(
+      (await admin.get('/api/v1/admin/dashboard').expect(200)).body.activeStaff,
+    ).toBe(activeStaffBefore + 1);
+    await admin
+      .post(`/api/v1/admin/staff/${tempStaff.body.id}/deactivate`)
+      .set(CSRF)
+      .expect(200);
+    expect(
+      (await admin.get('/api/v1/admin/dashboard').expect(200)).body.activeStaff,
+    ).toBe(activeStaffBefore);
 
     // Out-of-range page returns empty data without erroring.
     await admin

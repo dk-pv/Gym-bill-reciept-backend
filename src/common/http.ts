@@ -36,7 +36,7 @@ export class CsrfGuard implements CanActivate {
       throw new ForbiddenException(`Missing ${CSRF_HEADER} header`);
     }
     const origin = req.get('origin');
-    if (origin && !this.config.corsOrigins.includes(origin)) {
+    if (origin && !this.config.isAllowedOrigin(origin)) {
       throw new ForbiddenException('Origin not allowed');
     }
     return true;

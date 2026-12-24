@@ -159,6 +159,7 @@ export class ListReceiptsQuery {
   q?: string;
   @IsOptional() @IsEnum(ReceiptStatus) status?: ReceiptStatus;
   @IsOptional() @IsEnum(PaymentMethod) paymentMethod?: PaymentMethod;
+  @IsOptional() @IsUUID() membershipPlanId?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page: number = 1;
   @IsOptional()
   @Type(() => Number)
