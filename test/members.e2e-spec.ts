@@ -1,5 +1,6 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { PrismaService } from '../src/database/prisma.service.js';
+import { addDurationYmd, istDate } from '../src/receipts/numbering.js';
 import {
   adminClient,
   binary,
@@ -65,7 +66,15 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     }
     await prisma.catalogueItem.updateMany({
       where: {
-        name: { in: ['Water Bottle E2E', 'Gym Cap E2E', 'Gym T-shirt E2E'] },
+        name: {
+          in: [
+            'Water Bottle E2E',
+            'Gym Cap E2E',
+            'Gym T-shirt E2E',
+            'Cap Duplicate Guard E2E',
+            'Bottle Duplicate Guard E2E',
+          ],
+        },
       },
       data: { active: false },
     });
@@ -260,8 +269,9 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       (search.body as Array<{ id: string }>).some((m) => m.id === memberId),
     ).toBe(true);
 
+    // Membership started 2026-10-01 (1 month) expired 2026-11-01, so sync marks it EXPIRED automatically.
     const filtered = await admin
-      .get(`/api/v1/members?membershipPlanId=${monthly.id}&status=ACTIVE&q=998877`)
+      .get(`/api/v1/members?membershipPlanId=${monthly.id}&status=EXPIRED&q=998877`)
       .expect(200);
     expect(
       (filtered.body.data as Array<{ id: string }>).some((m) => m.id === memberId),
@@ -1151,26 +1161,26 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       (p: { planCode: string }) => p.planCode === 'MONTHLY',
     ) as { id: string; catalogueItemId: string };
 
-    // Legacy Indian number saved without "+" normalizes to "+91 9876543210"
+    // Legacy Indian number saved without "+" normalizes to "+91 9876543211"
     const legacyIn = (
       await staff
         .post('/api/v1/billing/members')
         .set(CSRF)
-        .send({ name: 'Intl Indian Member', mobile: '9876543210' })
+        .send({ name: 'Intl Indian Member', mobile: '9876543211' })
         .expect(201)
     ).body as { id: string; mobile: string };
-    expect(legacyIn.mobile).toBe('+91 9876543210');
+    expect(legacyIn.mobile).toBe('+91 9876543211');
 
-    // Duplicate check matches "+91 9876543210" and compact "+919876543210"
+    // Duplicate check matches "+91 9876543211" and compact "+919876543211"
     await staff
       .post('/api/v1/billing/members')
       .set(CSRF)
-      .send({ name: 'Intl Indian Member', mobile: '+91 9876543210' })
+      .send({ name: 'Intl Indian Member', mobile: '+91 9876543211' })
       .expect(409);
     await staff
       .post('/api/v1/billing/members')
       .set(CSRF)
-      .send({ name: 'Intl Indian Member', mobile: '+919876543210' })
+      .send({ name: 'Intl Indian Member', mobile: '+919876543211' })
       .expect(409);
 
     // UAE (+971) and USA (+1) numbers preserve their country codes
@@ -1246,5 +1256,676 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         .expect(201)
     ).body as { memberPhone: string };
     expect(issued.memberPhone).toBe('+971 501234567');
+  });
+
+  it('never re-charges existing membership plans and enforces explicit receipt items on the backend', async () => {
+    const plansRes = await admin.get('/api/v1/plans').expect(200);
+    const allPlans = plansRes.body as Array<{
+      id: string;
+      planCode: string;
+      name: string;
+      catalogueItemId: string;
+    }>;
+    const annual = allPlans.find((p) => p.planCode === 'ANNUAL')!;
+    const monthly = allPlans.find((p) => p.planCode === 'MONTHLY')!;
+
+    const cap = (
+      await admin
+        .post('/api/v1/catalogue')
+        .set(CSRF)
+        .send({ name: 'Cap Duplicate Guard E2E', price: '399' })
+        .expect(201)
+    ).body as { id: string };
+    const bottle = (
+      await admin
+        .post('/api/v1/catalogue')
+        .set(CSRF)
+        .send({ name: 'Bottle Duplicate Guard E2E', price: '250' })
+        .expect(201)
+    ).body as { id: string };
+
+    const issueReceipt = async (
+      items: Array<{
+        catalogueItemId?: string;
+        customName?: string;
+        unitPrice?: string;
+        quantity: number;
+      }>,
+      extra: Record<string, unknown> = {},
+    ) => {
+      const q = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items })
+        .expect(200);
+      return admin
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          items,
+          paymentMethod: 'CASH',
+          quoteHash: q.body.quoteHash,
+          ...extra,
+        });
+    };
+
+    // 1. Existing member first receipt: Annual Plan (₹20,000) + Cap (₹399) = ₹20,399.
+    const existingMember = (
+      await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({ name: 'Repeat Buyer Member', mobile: '+91 9811122233' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+
+    const firstReceipt = (
+      await issueReceipt(
+        [
+          { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+          { catalogueItemId: cap.id, quantity: 1 },
+        ],
+        {
+          memberId: existingMember.id,
+          memberCode: existingMember.memberCode,
+          memberName: existingMember.name,
+          membershipPlanId: annual.id,
+          membershipType: annual.name,
+        },
+      )
+    );
+    expect(firstReceipt.status).toBe(201);
+    expect(Number(firstReceipt.body.total)).toBe(20399);
+
+    const afterFirst = (
+      await admin.get(`/api/v1/members/${existingMember.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<unknown>;
+    };
+    expect(afterFirst.membershipPlanId).toBe(annual.id);
+    expect(afterFirst.membershipExpiryDate).toBeTruthy();
+    expect(afterFirst.history).toHaveLength(1);
+
+    // 2. Existing member + stale membershipPlanId NOT present in items is rejected.
+    const stalePlanRes = await issueReceipt(
+      [{ catalogueItemId: cap.id, quantity: 1 }],
+      {
+        memberId: existingMember.id,
+        memberCode: existingMember.memberCode,
+        memberName: existingMember.name,
+        membershipPlanId: annual.id,
+        membershipType: annual.name,
+      },
+    );
+    expect(stalePlanRes.status).toBe(400);
+    expect(String(stalePlanRes.body.message)).toBe(
+      'Selected membership plan must be included as a receipt line item.',
+    );
+
+    // 3. Existing member + new product only: Cap (₹399) only; Annual Plan untouched.
+    const productOnly = await issueReceipt(
+      [{ catalogueItemId: cap.id, quantity: 1 }],
+      {
+        memberId: existingMember.id,
+        memberCode: existingMember.memberCode,
+        memberName: existingMember.name,
+        membershipType: 'Annual', // stray label must be ignored when no plan is purchased
+      },
+    );
+    expect(productOnly.status).toBe(201);
+    expect(Number(productOnly.body.total)).toBe(399);
+    expect(productOnly.body.items).toHaveLength(1);
+    expect(productOnly.body.items[0].catalogueItemId).toBe(cap.id);
+    expect(productOnly.body.membershipPlanId).toBeNull();
+    expect(productOnly.body.membershipType).toBeNull();
+    expect(productOnly.body.membershipStart).toBeNull();
+    expect(productOnly.body.membershipEnd).toBeNull();
+
+    const afterProductOnly = (
+      await admin.get(`/api/v1/members/${existingMember.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<unknown>;
+    };
+    expect(afterProductOnly.membershipPlanId).toBe(annual.id);
+    expect(afterProductOnly.membershipExpiryDate).toBe(
+      afterFirst.membershipExpiryDate,
+    );
+    expect(afterProductOnly.history).toHaveLength(1);
+
+    // 4. Existing member + custom item only: membership & history unchanged.
+    const customOnly = await issueReceipt(
+      [{ customName: 'Locker Key Replacement', unitPrice: '500', quantity: 1 }],
+      {
+        memberId: existingMember.id,
+        memberCode: existingMember.memberCode,
+        memberName: existingMember.name,
+      },
+    );
+    expect(customOnly.status).toBe(201);
+    expect(Number(customOnly.body.total)).toBe(500);
+    expect(customOnly.body.items).toHaveLength(1);
+    expect(customOnly.body.membershipPlanId).toBeNull();
+
+    const afterCustomOnly = (
+      await admin.get(`/api/v1/members/${existingMember.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<unknown>;
+    };
+    expect(afterCustomOnly.membershipPlanId).toBe(annual.id);
+    expect(afterCustomOnly.membershipExpiryDate).toBe(
+      afterFirst.membershipExpiryDate,
+    );
+    expect(afterCustomOnly.history).toHaveLength(1);
+
+    // 5. Existing member + new membership plan only (derived even when membershipPlanId omitted).
+    // Current active Annual stays ACTIVE; new Monthly is queued sequentially as UPCOMING.
+    const newPlanOnly = await issueReceipt(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: existingMember.id,
+        memberCode: existingMember.memberCode,
+        memberName: existingMember.name,
+        membershipType: monthly.name,
+      },
+    );
+    expect(newPlanOnly.status).toBe(201);
+    expect(Number(newPlanOnly.body.total)).toBe(4000);
+    expect(newPlanOnly.body.membershipPlanId).toBe(monthly.id);
+
+    const afterPlanOnly = (
+      await admin.get(`/api/v1/members/${existingMember.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      history: Array<{ planName: string; status: string }>;
+      upcomingMemberships: Array<{ planName: string; status: string }>;
+    };
+    expect(afterPlanOnly.membershipPlanId).toBe(annual.id);
+    expect(afterPlanOnly.history).toHaveLength(2);
+    expect(afterPlanOnly.upcomingMemberships).toHaveLength(1);
+    expect(afterPlanOnly.upcomingMemberships[0].planName).toBe(monthly.name);
+    expect(afterPlanOnly.upcomingMemberships[0].status).toBe('UPCOMING');
+
+    // 6. Existing member + membership plan + multiple products.
+    const planPlusProducts = await issueReceipt(
+      [
+        { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+        { catalogueItemId: cap.id, quantity: 1 },
+        { catalogueItemId: bottle.id, quantity: 2 },
+      ],
+      {
+        memberId: existingMember.id,
+        memberCode: existingMember.memberCode,
+        memberName: existingMember.name,
+        membershipPlanId: annual.id,
+        membershipType: annual.name,
+      },
+    );
+    expect(planPlusProducts.status).toBe(201);
+    expect(Number(planPlusProducts.body.total)).toBe(20000 + 399 + 500);
+    expect(planPlusProducts.body.items).toHaveLength(3);
+
+    const afterPlanPlusProducts = (
+      await admin.get(`/api/v1/members/${existingMember.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      history: Array<unknown>;
+      upcomingMemberships: Array<{ planName: string; status: string }>;
+    };
+    expect(afterPlanPlusProducts.membershipPlanId).toBe(annual.id);
+    expect(afterPlanPlusProducts.history).toHaveLength(3);
+    expect(afterPlanPlusProducts.upcomingMemberships).toHaveLength(2);
+
+    // 7. New member + membership plan + product.
+    const brandNew = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Fresh Sign Up Member', mobile: '+91 9822233344' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+
+    const freshReceipt = await issueReceipt(
+      [
+        { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
+        { catalogueItemId: cap.id, quantity: 1 },
+      ],
+      {
+        memberId: brandNew.id,
+        memberCode: brandNew.memberCode,
+        memberName: brandNew.name,
+        membershipPlanId: monthly.id,
+        membershipType: monthly.name,
+      },
+    );
+    expect(freshReceipt.status).toBe(201);
+    expect(Number(freshReceipt.body.total)).toBe(4399);
+    expect(freshReceipt.body.items).toHaveLength(2);
+
+    const afterFresh = (
+      await admin.get(`/api/v1/members/${brandNew.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      history: Array<unknown>;
+    };
+    expect(afterFresh.membershipPlanId).toBe(monthly.id);
+    expect(afterFresh.history).toHaveLength(1);
+  });
+
+  it('schedules multiple memberships sequentially, auto-activates expired transitions, and handles all 9 edge cases', async () => {
+    const today = istDate(new Date());
+    const y1 = addDurationYmd(today, 1, 'YEARS');
+    const y2 = addDurationYmd(y1, 1, 'YEARS');
+    const y3 = addDurationYmd(y2, 1, 'YEARS');
+    const y4 = addDurationYmd(y3, 1, 'YEARS');
+
+    const plansRes = await admin.get('/api/v1/plans').expect(200);
+    const allPlans = plansRes.body as Array<{
+      id: string;
+      planCode: string;
+      name: string;
+      catalogueItemId: string;
+    }>;
+    const annual = allPlans.find((p) => p.planCode === 'ANNUAL')!;
+    const monthly = allPlans.find((p) => p.planCode === 'MONTHLY')!;
+
+    const cap = (
+      await admin
+        .get('/api/v1/catalogue')
+        .expect(200)
+    ).body.find((i: { name: string }) => i.name === 'Cap Duplicate Guard E2E') as {
+      id: string;
+    };
+    const bottle = (
+      await admin
+        .get('/api/v1/catalogue')
+        .expect(200)
+    ).body.find((i: { name: string }) => i.name === 'Bottle Duplicate Guard E2E') as {
+      id: string;
+    };
+
+    const issueReceipt = async (
+      items: Array<{ catalogueItemId: string; quantity: number }>,
+      extra: Record<string, unknown> = {},
+    ) => {
+      const q = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items })
+        .expect(200);
+      return admin
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          items,
+          paymentMethod: 'CASH',
+          quoteHash: q.body.quoteHash,
+          ...extra,
+        });
+    };
+
+    // Edge case 1: New member purchases one Annual plan -> ACTIVE today..+1y.
+    const m1 = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Seq One Plan Member', mobile: '+91 9833300001' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+    const r1 = await issueReceipt(
+      [{ catalogueItemId: annual.catalogueItemId, quantity: 1 }],
+      { memberId: m1.id, memberCode: m1.memberCode, memberName: m1.name },
+    );
+    expect(r1.status).toBe(201);
+    expect(Number(r1.body.total)).toBe(20000);
+    expect(r1.body.membershipStart.slice(0, 10)).toBe(today);
+    expect(r1.body.membershipEnd.slice(0, 10)).toBe(y1);
+
+    // Edge case 2: Existing member purchases one additional Annual plan -> UPCOMING +1y..+2y.
+    const r2 = await issueReceipt(
+      [{ catalogueItemId: annual.catalogueItemId, quantity: 1 }],
+      { memberId: m1.id, memberCode: m1.memberCode, memberName: m1.name },
+    );
+    expect(r2.status).toBe(201);
+    expect(r2.body.membershipStart.slice(0, 10)).toBe(y1);
+    expect(r2.body.membershipEnd.slice(0, 10)).toBe(y2);
+
+    // Edge case 3: Existing member purchases two Annual plans together -> 2 separate items, +2y..+3y & +3y..+4y.
+    const r3 = await issueReceipt(
+      [
+        { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+        { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+      ],
+      { memberId: m1.id, memberCode: m1.memberCode, memberName: m1.name },
+    );
+    expect(r3.status).toBe(201);
+    expect(Number(r3.body.total)).toBe(40000);
+    expect(r3.body.items).toHaveLength(2);
+    expect(r3.body.membershipStart.slice(0, 10)).toBe(y2);
+    expect(r3.body.membershipEnd.slice(0, 10)).toBe(y4);
+
+    // Edge case 8: Member has multiple upcoming memberships, visible on admin detail and billing search.
+    const m1Detail = (
+      await admin.get(`/api/v1/members/${m1.id}`).expect(200)
+    ).body as {
+      membershipPlanId: string | null;
+      membershipStartDate: string | null;
+      membershipExpiryDate: string | null;
+      status: string;
+      history: Array<{ startDate: string; expiryDate: string; status: string; priceCharged: string }>;
+      upcomingMemberships: Array<{ startDate: string; expiryDate: string; status: string }>;
+    };
+    expect(m1Detail.status).toBe('ACTIVE');
+    expect(m1Detail.membershipStartDate?.slice(0, 10)).toBe(today);
+    expect(m1Detail.membershipExpiryDate?.slice(0, 10)).toBe(y1);
+    expect(m1Detail.history).toHaveLength(4);
+    expect(m1Detail.upcomingMemberships.map((u) => [u.startDate.slice(0, 10), u.expiryDate.slice(0, 10), u.status])).toEqual([
+      [y1, y2, 'UPCOMING'],
+      [y2, y3, 'UPCOMING'],
+      [y3, y4, 'UPCOMING'],
+    ]);
+
+    const billingFound = (
+      await admin.get(`/api/v1/billing/members?q=${encodeURIComponent(m1.memberCode)}`).expect(200)
+    ).body as Array<{ id: string; upcomingMemberships: Array<{ status: string }> }>;
+    expect(billingFound.find((m) => m.id === m1.id)?.upcomingMemberships).toHaveLength(3);
+
+    // Edge case 5: Existing member purchases product without purchasing a plan -> schedule unchanged.
+    const rProd = await issueReceipt(
+      [{ catalogueItemId: cap.id, quantity: 1 }],
+      { memberId: m1.id, memberCode: m1.memberCode, memberName: m1.name },
+    );
+    expect(rProd.status).toBe(201);
+    expect(Number(rProd.body.total)).toBe(399);
+    const m1AfterProd = (await admin.get(`/api/v1/members/${m1.id}`).expect(200)).body as {
+      history: Array<unknown>;
+      membershipExpiryDate: string | null;
+    };
+    expect(m1AfterProd.history).toHaveLength(4);
+    expect(m1AfterProd.membershipExpiryDate?.slice(0, 10)).toBe(y1);
+
+    // Edge case 6: Existing member purchases a plan + multiple products.
+    const rCombo = await issueReceipt(
+      [
+        { catalogueItemId: monthly.catalogueItemId, quantity: 1 },
+        { catalogueItemId: cap.id, quantity: 1 },
+        { catalogueItemId: bottle.id, quantity: 2 },
+      ],
+      { memberId: m1.id, memberCode: m1.memberCode, memberName: m1.name },
+    );
+    expect(rCombo.status).toBe(201);
+    expect(Number(rCombo.body.total)).toBe(4000 + 399 + 500);
+    expect(rCombo.body.items).toHaveLength(3);
+    expect(rCombo.body.membershipStart.slice(0, 10)).toBe(y4);
+    expect(rCombo.body.membershipEnd.slice(0, 10)).toBe(addDurationYmd(y4, 1, 'MONTHS'));
+
+    // Edge case 4: New member purchases three Annual plans together in one receipt (₹60,000).
+    const m3 = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Triple Annual Member', mobile: '+91 9833300003' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+    const rTriple = await issueReceipt(
+      [
+        { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+        { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+        { catalogueItemId: annual.catalogueItemId, quantity: 1 },
+      ],
+      { memberId: m3.id, memberCode: m3.memberCode, memberName: m3.name },
+    );
+    expect(rTriple.status).toBe(201);
+    expect(Number(rTriple.body.total)).toBe(60000);
+    expect(rTriple.body.items).toHaveLength(3);
+    expect(rTriple.body.membershipStart.slice(0, 10)).toBe(today);
+    expect(rTriple.body.membershipEnd.slice(0, 10)).toBe(y3);
+
+    const m3Detail = (
+      await admin.get(`/api/v1/members/${m3.id}`).expect(200)
+    ).body as {
+      membershipStartDate: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<{ startDate: string; expiryDate: string; status: string; priceCharged: string }>;
+      upcomingMemberships: Array<{ startDate: string; expiryDate: string; status: string }>;
+    };
+    expect(m3Detail.membershipStartDate?.slice(0, 10)).toBe(today);
+    expect(m3Detail.membershipExpiryDate?.slice(0, 10)).toBe(y1);
+    const m3Chrono = [...m3Detail.history].sort((a, b) =>
+      a.startDate < b.startDate ? -1 : 1,
+    );
+    expect(
+      m3Chrono.map((h) => [
+        h.startDate.slice(0, 10),
+        h.expiryDate.slice(0, 10),
+        h.status,
+        Number(h.priceCharged),
+      ]),
+    ).toEqual([
+      [today, y1, 'ACTIVE', 20000],
+      [y1, y2, 'UPCOMING', 20000],
+      [y2, y3, 'UPCOMING', 20000],
+    ]);
+
+    // Edge case 7: Existing membership expires and the next UPCOMING plan activates automatically.
+    // Simulate clock moving forward by shifting the three periods back by 1 year.
+    const prevYearStart = addDurationYmd(today, -1, 'YEARS');
+    await prisma.membershipHistory.update({
+      where: { id: (await prisma.membershipHistory.findMany({ where: { memberId: m3.id }, orderBy: { startDate: 'asc' } }))[0].id },
+      data: { startDate: new Date(prevYearStart), expiryDate: new Date(today) },
+    });
+    const m3HistoryRows = await prisma.membershipHistory.findMany({
+      where: { memberId: m3.id },
+      orderBy: { startDate: 'asc' },
+    });
+    await prisma.membershipHistory.update({
+      where: { id: m3HistoryRows[1].id },
+      data: { startDate: new Date(today), expiryDate: new Date(y1) },
+    });
+    await prisma.membershipHistory.update({
+      where: { id: m3HistoryRows[2].id },
+      data: { startDate: new Date(y1), expiryDate: new Date(y2) },
+    });
+
+    const m3AfterRoll = (
+      await admin.get(`/api/v1/members/${m3.id}`).expect(200)
+    ).body as {
+      status: string;
+      membershipStartDate: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<{ startDate: string; expiryDate: string; status: string }>;
+      upcomingMemberships: Array<{ startDate: string; expiryDate: string; status: string }>;
+    };
+    expect(m3AfterRoll.status).toBe('ACTIVE');
+    expect(m3AfterRoll.membershipStartDate?.slice(0, 10)).toBe(today);
+    expect(m3AfterRoll.membershipExpiryDate?.slice(0, 10)).toBe(y1);
+    const rolledChrono = [...m3AfterRoll.history].sort((a, b) =>
+      a.startDate < b.startDate ? -1 : 1,
+    );
+    expect(rolledChrono.map((h) => h.status)).toEqual([
+      'EXPIRED',
+      'ACTIVE',
+      'UPCOMING',
+    ]);
+    expect(m3AfterRoll.upcomingMemberships).toHaveLength(1);
+    expect(m3AfterRoll.upcomingMemberships[0].startDate.slice(0, 10)).toBe(y1);
+
+    // Edge case 9: Expired member purchases a new plan -> starts today IST, ACTIVE, history preserved.
+    const oldStart = addDurationYmd(today, -2, 'YEARS');
+    const oldEnd = addDurationYmd(today, -1, 'YEARS');
+    const expiredMember = (
+      await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({
+          name: 'Expired Return Member',
+          mobile: '+91 9833300009',
+          membershipPlanId: annual.id,
+          membershipStartDate: oldStart,
+          membershipExpiryDate: oldEnd,
+        })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+
+    // Verify list auto-marks expired member as EXPIRED even with no prior login/action on expiry day.
+    const expListCheck = (
+      await admin.get(`/api/v1/members?q=${encodeURIComponent(expiredMember.memberCode)}`).expect(200)
+    ).body as { data: Array<{ id: string; status: string }> };
+    expect(expListCheck.data.find((m) => m.id === expiredMember.id)?.status).toBe('EXPIRED');
+
+    const rRenew = await issueReceipt(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: expiredMember.id,
+        memberCode: expiredMember.memberCode,
+        memberName: expiredMember.name,
+      },
+    );
+    expect(rRenew.status).toBe(201);
+    const expDetail = (
+      await admin.get(`/api/v1/members/${expiredMember.id}`).expect(200)
+    ).body as {
+      status: string;
+      membershipPlanId: string | null;
+      membershipStartDate: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<{ startDate: string; status: string }>;
+    };
+    expect(expDetail.status).toBe('ACTIVE');
+    expect(expDetail.membershipPlanId).toBe(monthly.id);
+    expect(expDetail.membershipStartDate?.slice(0, 10)).toBe(today);
+    expect(expDetail.membershipExpiryDate?.slice(0, 10)).toBe(addDurationYmd(today, 1, 'MONTHS'));
+    expect(expDetail.history).toHaveLength(2);
+    const expChrono = [...expDetail.history].sort((a, b) => (a.startDate < b.startDate ? -1 : 1));
+    expect(expChrono.map((h) => h.status)).toEqual(['EXPIRED', 'ACTIVE']);
+  });
+
+  it('enforces unique normalized WhatsApp numbers across create, edit, country codes, search, and concurrency', async () => {
+    const dupMsg = 'This WhatsApp number is already registered with another member.';
+
+    // 1. Create member A with a new WhatsApp number.
+    const memberA = (
+      await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({ name: 'WA Member A', mobile: '+91 7994336233' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; mobile: string };
+    expect(memberA.mobile).toBe('+91 7994336233');
+
+    // 2. Different formatting variants & different member name are ALL rejected with 409.
+    for (const variant of [
+      '+91 7994336233',
+      '+91-7994336233',
+      '+917994336233',
+      '7994336233',
+      '917994336233',
+      '07994336233',
+    ]) {
+      const res = await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({ name: 'WA Duplicate Member', mobile: variant })
+        .expect(409);
+      expect(String(res.body.message)).toBe(dupMsg);
+
+      const billingRes = await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'WA Billing Dup', mobile: variant })
+        .expect(409);
+      expect(String(billingRes.body.message)).toBe(dupMsg);
+    }
+
+    // 3. Edit member A without changing their number (including alternate formatting).
+    const selfEdited = (
+      await admin
+        .patch(`/api/v1/members/${memberA.id}`)
+        .set(CSRF)
+        .send({ name: 'WA Member A Updated', mobile: '+91-7994336233' })
+        .expect(200)
+    ).body as { name: string; mobile: string };
+    expect(selfEdited.name).toBe('WA Member A Updated');
+    expect(selfEdited.mobile).toBe('+91 7994336233');
+
+    // 4. Different country code with the same national digits is distinguishable and allowed.
+    const memberUae = (
+      await admin
+        .post('/api/v1/members')
+        .set(CSRF)
+        .send({ name: 'WA UAE Member', mobile: '+971 7994336233' })
+        .expect(201)
+    ).body as { id: string; mobile: string };
+    expect(memberUae.mobile).toBe('+971 7994336233');
+
+    // 5. Change member B's number to an unused number -> allowed.
+    const memberB = (
+      await admin
+        .patch(`/api/v1/members/${memberUae.id}`)
+        .set(CSRF)
+        .send({ mobile: '+91 7994336244' })
+        .expect(200)
+    ).body as { id: string; mobile: string };
+    expect(memberB.mobile).toBe('+91 7994336244');
+
+    // 6. Try changing member B's number to member A's number -> rejected with 409.
+    const conflictEdit = await admin
+      .patch(`/api/v1/members/${memberB.id}`)
+      .set(CSRF)
+      .send({ mobile: '+91-7994336233' })
+      .expect(409);
+    expect(String(conflictEdit.body.message)).toBe(dupMsg);
+
+    // 7. Concurrent duplicate registration attempts across formats: exactly 1 succeeds, 4 fail with 409.
+    const concurrentVariants = [
+      '+91 7994336255',
+      '+91-7994336255',
+      '+917994336255',
+      '7994336255',
+      '917994336255',
+    ];
+    const concurrentResults = await Promise.all(
+      concurrentVariants.map((variant, idx) =>
+        admin
+          .post('/api/v1/billing/members')
+          .set(CSRF)
+          .send({ name: `Concurrent WA ${idx}`, mobile: variant }),
+      ),
+    );
+    const createdCount = concurrentResults.filter((r) => r.status === 201).length;
+    const conflictResults = concurrentResults.filter((r) => r.status === 409);
+    expect(createdCount).toBe(1);
+    expect(conflictResults).toHaveLength(4);
+    expect(
+      conflictResults.every((r) => String(r.body.message) === dupMsg),
+    ).toBe(true);
+
+    // 8. Search works across spaced, hyphenated, compact, and national formats.
+    for (const term of ['+91 7994336233', '+91-7994336233', '+917994336233', '7994336233']) {
+      const found = (
+        await admin
+          .get(`/api/v1/billing/members?q=${encodeURIComponent(term)}`)
+          .expect(200)
+      ).body as Array<{ id: string }>;
+      expect(found.map((m) => m.id)).toContain(memberA.id);
+    }
+
+    // 9. Database-level unique expression index rejects direct duplicate inserts even bypassing app checks.
+    await expect(
+      prisma.member.create({
+        data: {
+          memberCode: 'RAW-DUP-WA-1',
+          name: 'Direct DB Dup',
+          mobile: '+91-7994336233',
+          status: 'ACTIVE',
+        },
+      }),
+    ).rejects.toThrow();
   });
 });

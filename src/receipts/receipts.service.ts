@@ -21,7 +21,14 @@ import { normalizeInternationalPhone } from '../common/phone.js';
 import { calculateReceipt } from './calculator.js';
 import { StorageService } from '../storage/storage.service.js';
 import {
-  addDurationYmd,
+  buildSequentialSchedule,
+  classifyPeriodStatus,
+  resolveScheduleAnchor,
+  syncAllMemberMemberships,
+  syncMemberMembershipState,
+  ymdOf,
+} from '../members/membership-schedule.js';
+import {
   financialYear,
   formatReceiptNumber,
   istDate,
@@ -116,6 +123,7 @@ const toIssuer = (settings: SettingsWithAssets): Issuer => ({
 
 const COUNTERS = Prisma.raw(`"${DB_SCHEMA}"."receipt_counters"`);
 const RECEIPTS = Prisma.raw(`"${DB_SCHEMA}"."receipts"`);
+const MEMBERS = Prisma.raw(`"${DB_SCHEMA}"."members"`);
 const IST_CLOCK = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
   hour: '2-digit',
@@ -261,6 +269,7 @@ export class ReceiptsService {
             name: string;
             planCode: string;
             pricingType: string;
+            catalogueItemId: string;
             archivedAt: Date | null;
           } | null = null;
           if (dto.membershipPlanId) {
@@ -271,6 +280,7 @@ export class ReceiptsService {
                 name: true,
                 planCode: true,
                 pricingType: true,
+                catalogueItemId: true,
                 archivedAt: true,
               },
             });
@@ -279,44 +289,121 @@ export class ReceiptsService {
                 'Selected membership plan is not available',
               );
             }
+            if (
+              !lines.some((line) => line.item.id === linkedPlan!.catalogueItemId)
+            ) {
+              throw new BadRequestException(
+                'Selected membership plan must be included as a receipt line item.',
+              );
+            }
           }
 
-          if (reissue) await this.voidForReissue(tx, reissue, admin);
+          // Serialize concurrent membership scheduling for this member inside the transaction.
+          await tx.$queryRaw`SELECT "id" FROM ${MEMBERS} WHERE "id" = ${linkedMember.id}::uuid FOR UPDATE`;
+
+          if (reissue) {
+            await this.voidForReissue(tx, reissue, admin);
+            await tx.membershipHistory.updateMany({
+              where: {
+                receiptId: reissue.originalId,
+                status: { in: ['ACTIVE', 'UPCOMING'] },
+              },
+              data: { status: 'CANCELLED' },
+            });
+          }
 
           // Taken last, so the counter row stays locked for as short a time as possible.
           // A rollback also rolls the counter back: numbering stays gapless.
           const issuedAt = new Date();
           const todayYmd = istDate(issuedAt);
-          // Only FIXED membership plans set or extend gym membership validity.
-          // Personal Training duration is informational only.
-          const computedExpiries = lines.flatMap((line) => {
-            if (
-              line.item.membershipPlan &&
-              line.item.membershipPlan.pricingType === 'FIXED'
-            ) {
-              return [
-                addDurationYmd(
-                  todayYmd,
-                  line.item.membershipPlan.durationValue,
-                  line.item.membershipPlan.durationUnit,
-                ),
-              ];
+
+          await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
+
+          // Build sequential membership units ONLY from FIXED plans explicitly purchased on this receipt.
+          // Personal Training (VARIABLE) duration is informational only and never enters the queue.
+          const fixedUnits: Array<{
+            durationValue: number;
+            durationUnit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS';
+            plan: {
+              id: string;
+              name: string;
+              planCode: string;
+              pricingType: string;
+              durationValue: number;
+              durationUnit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS';
+            };
+            priceCharged: Decimal;
+          }> = [];
+          let hasVariablePlan = false;
+          for (let idx = 0; idx < lines.length; idx++) {
+            const line = lines[idx];
+            const plan = line.item.membershipPlan;
+            if (!plan) continue;
+            if (plan.pricingType === 'FIXED') {
+              const lineTotal = calc.lines[idx].lineTotal;
+              const qty = line.quantity;
+              const perUnit = lineTotal
+                .div(qty)
+                .toDecimalPlaces(2, Decimal.ROUND_DOWN);
+              const remainder = lineTotal.sub(perUnit.mul(qty));
+              for (let q = 0; q < qty; q++) {
+                fixedUnits.push({
+                  durationValue: plan.durationValue,
+                  durationUnit: plan.durationUnit,
+                  plan,
+                  priceCharged: q === qty - 1 ? perUnit.add(remainder) : perUnit,
+                });
+              }
+            } else if (plan.pricingType === 'VARIABLE') {
+              hasVariablePlan = true;
             }
-            return [];
-          });
-          const latestExpiry = computedExpiries.length
-            ? computedExpiries.reduce((max, cur) => (cur > max ? cur : max))
-            : null;
-          const membershipStart = latestExpiry
-            ? new Date(todayYmd)
+          }
+
+          let scheduledPeriods: ReturnType<
+            typeof buildSequentialSchedule<(typeof fixedUnits)[number]>
+          > = [];
+          if (fixedUnits.length > 0) {
+            const [memberDates, queuedPeriods] = await Promise.all([
+              tx.member.findUnique({
+                where: { id: linkedMember.id },
+                select: { membershipExpiryDate: true },
+              }),
+              tx.membershipHistory.findMany({
+                where: {
+                  memberId: linkedMember.id,
+                  status: { in: ['ACTIVE', 'UPCOMING'] },
+                  expiryDate: { not: null },
+                },
+                select: { expiryDate: true },
+              }),
+            ]);
+            const anchorYmd = resolveScheduleAnchor(todayYmd, [
+              ymdOf(memberDates?.membershipExpiryDate),
+              ...queuedPeriods.map((p) => ymdOf(p.expiryDate)),
+            ]);
+            scheduledPeriods = buildSequentialSchedule(
+              anchorYmd,
+              fixedUnits,
+              todayYmd,
+            );
+          }
+
+          const effectivePlan = linkedPlan ?? scheduledPeriods[0]?.plan.plan ?? null;
+          const membershipStart = scheduledPeriods.length
+            ? new Date(scheduledPeriods[0].startYmd)
             : dto.membershipStart
               ? new Date(dto.membershipStart)
               : null;
-          const membershipEnd = latestExpiry
-            ? new Date(latestExpiry)
+          const membershipEnd = scheduledPeriods.length
+            ? new Date(scheduledPeriods[scheduledPeriods.length - 1].expiryYmd)
             : dto.membershipEnd
               ? new Date(dto.membershipEnd)
               : null;
+          const hasMembership = Boolean(
+            effectivePlan || membershipStart || membershipEnd,
+          );
+          const membershipType =
+            hasMembership || hasVariablePlan ? dto.membershipType : undefined;
 
           const fy = financialYear(issuedAt);
           const [{ last_number }] = await tx.$queryRaw<
@@ -337,14 +424,14 @@ export class ReceiptsService {
               financialYear: fy,
               issuedAt,
               memberId: linkedMember.id,
-              membershipPlanId: linkedPlan?.id ?? null,
+              membershipPlanId: effectivePlan?.id ?? null,
               paperWidthMm: settings.paperWidthMm ?? 100,
               memberName: dto.memberName?.trim() || linkedMember.name,
               memberCode: dto.memberCode,
               memberPhone: dto.memberPhone
                 ? normalizeInternationalPhone(dto.memberPhone)
                 : dto.memberPhone,
-              membershipType: dto.membershipType,
+              membershipType,
               membershipStart,
               membershipEnd,
               subtotal: calc.subtotal,
@@ -397,56 +484,57 @@ export class ReceiptsService {
           });
 
           if (linkedMember) {
-            const hasMembership = Boolean(
-              linkedPlan || created.membershipStart || created.membershipEnd,
-            );
-            if (hasMembership) {
+            if (scheduledPeriods.length > 0) {
+              const totalCount = scheduledPeriods.length;
+              const baseNote =
+                dto.notes?.trim() || `Receipt ${created.receiptNumber}`;
+              for (let i = 0; i < totalCount; i++) {
+                const sp = scheduledPeriods[i];
+                await tx.membershipHistory.create({
+                  data: {
+                    memberId: linkedMember.id,
+                    membershipPlanId: sp.plan.plan.id,
+                    planName: sp.plan.plan.name,
+                    planCode: sp.plan.plan.planCode,
+                    priceCharged: sp.plan.priceCharged,
+                    eventType: reissue ? 'RECEIPT_REISSUED' : 'RECEIPT',
+                    status: sp.status,
+                    startDate: new Date(sp.startYmd),
+                    expiryDate: new Date(sp.expiryYmd),
+                    receiptId: created.id,
+                    notes:
+                      totalCount > 1
+                        ? `${baseNote} (${i + 1}/${totalCount})`.slice(0, 300)
+                        : baseNote.slice(0, 300),
+                  },
+                });
+              }
+              await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
+            } else if (hasMembership) {
+              const startYmd = ymdOf(created.membershipStart);
+              const expiryYmd = ymdOf(created.membershipEnd);
               await tx.membershipHistory.create({
                 data: {
                   memberId: linkedMember.id,
-                  membershipPlanId: linkedPlan?.id ?? null,
+                  membershipPlanId: effectivePlan?.id ?? null,
                   planName:
                     dto.membershipType?.trim() ||
-                    linkedPlan?.name ||
+                    effectivePlan?.name ||
                     lines[0]?.item.name ||
                     'Membership',
-                  planCode: linkedPlan?.planCode ?? null,
+                  planCode: effectivePlan?.planCode ?? null,
                   priceCharged: calc.total,
                   eventType: reissue ? 'RECEIPT_REISSUED' : 'RECEIPT',
+                  status: classifyPeriodStatus(startYmd, expiryYmd, todayYmd),
                   startDate: created.membershipStart,
                   expiryDate: created.membershipEnd,
                   receiptId: created.id,
-                  notes: dto.notes?.trim() || `Receipt ${created.receiptNumber}`,
+                  notes:
+                    dto.notes?.trim() || `Receipt ${created.receiptNumber}`,
                 },
               });
-            }
-            if (!reissue && hasMembership) {
-              const memberPatch: Prisma.MemberUncheckedUpdateInput = {
-                ...(linkedPlan && linkedPlan.pricingType === 'FIXED'
-                  ? {
-                      membershipPlanId: linkedPlan.id,
-                      membershipPlanName: linkedPlan.name,
-                    }
-                  : {}),
-                ...(created.membershipStart
-                  ? { membershipStartDate: created.membershipStart }
-                  : {}),
-                ...(created.membershipEnd
-                  ? {
-                      membershipExpiryDate: created.membershipEnd,
-                      status:
-                        created.membershipEnd.toISOString().slice(0, 10) <
-                        istDate(issuedAt)
-                          ? 'EXPIRED'
-                          : 'ACTIVE',
-                    }
-                  : {}),
-              };
-              if (Object.keys(memberPatch).length > 0) {
-                await tx.member.update({
-                  where: { id: linkedMember.id },
-                  data: memberPatch,
-                });
+              if (!reissue && (created.membershipStart || created.membershipEnd)) {
+                await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
               }
             }
           }
@@ -845,6 +933,7 @@ export class ReceiptsService {
         };
       }
 
+      await syncAllMemberMemberships(this.prisma, today);
       // Sequential count queries keep Neon/pg single-client usage warning-free and avoid loading rows.
       const todayDate = new Date(`${today}T00:00:00.000Z`);
       const soonDate = new Date(todayDate.getTime() + 7 * 86_400_000);
@@ -928,18 +1017,16 @@ export class ReceiptsService {
     const catalogueIds = lines.flatMap((l) =>
       l.catalogueItemId ? [l.catalogueItemId] : [],
     );
-    if (new Set(catalogueIds).size !== catalogueIds.length) {
-      throw new BadRequestException(
-        'List each catalogue item once and use quantity instead',
-      );
-    }
-    const found = catalogueIds.length
+    const uniqueCatalogueIds = [...new Set(catalogueIds)];
+    const found = uniqueCatalogueIds.length
       ? await db.catalogueItem.findMany({
-          where: { id: { in: catalogueIds } },
+          where: { id: { in: uniqueCatalogueIds } },
           include: {
             membershipPlan: {
               select: {
                 id: true,
+                name: true,
+                planCode: true,
                 pricingType: true,
                 durationValue: true,
                 durationUnit: true,
@@ -950,6 +1037,19 @@ export class ReceiptsService {
         })
       : [];
     const byId = new Map(found.map((item) => [item.id, item]));
+    const seenNonFixedPlanIds = new Set<string>();
+    for (const line of lines) {
+      if (!line.catalogueItemId) continue;
+      const item = byId.get(line.catalogueItemId);
+      // Allow repeating FIXED membership plans as separate receipt line items for sequential scheduling.
+      if (item?.membershipPlan?.pricingType === 'FIXED') continue;
+      if (seenNonFixedPlanIds.has(line.catalogueItemId)) {
+        throw new BadRequestException(
+          'List each catalogue item once and use quantity instead',
+        );
+      }
+      seenNonFixedPlanIds.add(line.catalogueItemId);
+    }
     return lines.map((line) => {
       if (!line.catalogueItemId) {
         const customName = line.customName?.trim();
@@ -979,6 +1079,8 @@ export class ReceiptsService {
             gstRate: new Decimal(0),
             membershipPlan: null as null | {
               id: string;
+              name: string;
+              planCode: string;
               pricingType: string;
               durationValue: number;
               durationUnit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS';

@@ -1,8 +1,4 @@
-// Gym Billing — Phase 1 schema (receipts only; no login, see docs/FUTURE-LOGIN.md).
-// All tables live in the Postgres schema "gym_billing", set on the connection by
-// prisma.config.ts (CLI) and PrismaService (runtime).
-// Extra integrity rules Prisma cannot express (CHECK constraints, immutability trigger)
-// are appended by hand to the migration SQL.
+
 
 generator client {
   provider            = "prisma-client"
@@ -69,6 +65,13 @@ enum MemberStatus {
   INACTIVE
   EXPIRED
   ARCHIVED
+}
+
+enum MembershipPeriodStatus {
+  ACTIVE
+  UPCOMING
+  EXPIRED
+  CANCELLED
 }
 
 enum MemberGender {
@@ -305,15 +308,17 @@ model MembershipHistory {
   planName         String          @map("plan_name") @db.VarChar(120)
   planCode         String?         @map("plan_code") @db.VarChar(30)
   priceCharged     Decimal?        @map("price_charged") @db.Decimal(12, 2)
-  eventType        String          @map("event_type") @db.VarChar(20)
-  startDate        DateTime?       @map("start_date") @db.Date
-  expiryDate       DateTime?       @map("expiry_date") @db.Date
-  receiptId        String?         @map("receipt_id") @db.Uuid
-  receipt          Receipt?        @relation(fields: [receiptId], references: [id], onDelete: Restrict)
-  notes            String?         @db.VarChar(300)
-  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  eventType        String                 @map("event_type") @db.VarChar(20)
+  status           MembershipPeriodStatus @default(ACTIVE)
+  startDate        DateTime?              @map("start_date") @db.Date
+  expiryDate       DateTime?              @map("expiry_date") @db.Date
+  receiptId        String?                @map("receipt_id") @db.Uuid
+  receipt          Receipt?               @relation(fields: [receiptId], references: [id], onDelete: Restrict)
+  notes            String?                @db.VarChar(300)
+  createdAt        DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
 
   @@index([memberId, createdAt(sort: Desc)])
+  @@index([memberId, status, startDate])
   @@index([receiptId])
   @@map("membership_history")
 }

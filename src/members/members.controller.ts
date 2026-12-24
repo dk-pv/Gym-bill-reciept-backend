@@ -38,8 +38,8 @@ import {
   type AuthenticatedRequest,
   Roles,
 } from '../auth/auth.guard.js';
-import { isPrismaError, PrismaService } from '../database/prisma.service.js';
-import type { Prisma } from '../generated/prisma/client.js';
+import { isPrismaError, DB_SCHEMA, PrismaService } from '../database/prisma.service.js';
+import { Prisma } from '../generated/prisma/client.js';
 import {
   MemberGender,
   MemberIdYearMode,
@@ -47,6 +47,7 @@ import {
 } from '../generated/prisma/enums.js';
 import { istDate, istDayStart } from '../receipts/numbering.js';
 import {
+  DUPLICATE_WHATSAPP_MESSAGE,
   IsInternationalPhone,
   normalizeInternationalPhone,
   phoneLookupVariants,
@@ -57,6 +58,13 @@ import {
   computeExpiryDate,
   reserveManualMemberCode,
 } from './member-id.js';
+import {
+  classifyPeriodStatus,
+  resolveScheduleAnchor,
+  syncAllMemberMemberships,
+  syncMemberMembershipState,
+  ymdOf,
+} from './membership-schedule.js';
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const MEMBER_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9/_-]{1,39}$/;
@@ -70,6 +78,65 @@ function parseDateColumn(value: string, label: string): Date {
     throw new BadRequestException(`${label} is not a valid date`);
   }
   return d;
+}
+
+function phoneSearchOrClauses(term: string): Prisma.MemberWhereInput[] {
+  const clauses: Prisma.MemberWhereInput[] = [{ mobile: { contains: term } }];
+  if (/^[+\d\s()-]+$/.test(term)) {
+    const digits = term.replace(/\D/g, '');
+    if (digits.length >= 3) {
+      const stripped =
+        /^91[6-9]\d{9}$/.test(digits)
+          ? digits.slice(2)
+          : /^0[6-9]\d{9}$/.test(digits)
+            ? digits.slice(1)
+            : term.trim().startsWith('+') && digits.startsWith('91') && digits.length > 4
+              ? digits.slice(2)
+              : digits;
+      if (stripped !== term) {
+        clauses.push({ mobile: { contains: stripped } });
+      }
+      if (term.trim().startsWith('+') && !term.includes(' ') && digits.length > 3) {
+        const norm = normalizeInternationalPhone(term);
+        if (norm && norm !== term) {
+          clauses.push({ mobile: { contains: norm } });
+        }
+      }
+    }
+  }
+  return clauses;
+}
+
+function asText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === 'string').join(' ');
+  return '';
+}
+
+function isDuplicateMobileError(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const err = e as {
+    message?: unknown;
+    meta?: {
+      target?: unknown;
+      driverAdapterError?: {
+        cause?: {
+          constraint?: { index?: unknown };
+          originalMessage?: unknown;
+        };
+      };
+    };
+  };
+  const haystack = [
+    asText(err.message),
+    asText(err.meta?.target),
+    asText(err.meta?.driverAdapterError?.cause?.constraint?.index),
+    asText(err.meta?.driverAdapterError?.cause?.originalMessage),
+  ].join(' ');
+  return (
+    haystack.includes('members_mobile_unique_normalized_key') ||
+    haystack.includes('mobile')
+  );
 }
 
 const emptyToNull = () =>
@@ -90,7 +157,7 @@ class CreateMemberDto {
 
   @IsOptional()
   @emptyToNull()
-  @IsInternationalPhone('Please enter a valid mobile number.')
+  @IsInternationalPhone('Please enter a valid WhatsApp number.')
   mobile?: string | null;
 
   @IsOptional()
@@ -170,11 +237,31 @@ class BillingCreateMemberDto {
 
   @IsOptional()
   @emptyToNull()
-  @IsInternationalPhone('Please enter a valid mobile number.')
+  @IsInternationalPhone('Please enter a valid WhatsApp number.')
   mobile?: string | null;
 
   @IsOptional() @emptyToNull() @IsEnum(MemberGender) gender?: MemberGender | null;
 }
+
+const MEMBERS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."members"`);
+
+const UPCOMING_HISTORY_SELECT = {
+  where: {
+    status: 'UPCOMING',
+    startDate: { not: null },
+    expiryDate: { not: null },
+  },
+  orderBy: [{ startDate: 'asc' }, { createdAt: 'asc' }],
+  select: {
+    id: true,
+    membershipPlanId: true,
+    planName: true,
+    planCode: true,
+    startDate: true,
+    expiryDate: true,
+    status: true,
+  },
+} satisfies Prisma.Member$historyArgs;
 
 const BILLING_MEMBER_SELECT = {
   id: true,
@@ -186,7 +273,13 @@ const BILLING_MEMBER_SELECT = {
   membershipStartDate: true,
   membershipExpiryDate: true,
   status: true,
+  history: UPCOMING_HISTORY_SELECT,
 } satisfies Prisma.MemberSelect;
+
+function mapBillingMember<T extends { history: unknown[] }>(row: T) {
+  const { history, ...rest } = row;
+  return { ...rest, upcomingMemberships: history };
+}
 
 @Injectable()
 export class MembersService {
@@ -196,6 +289,7 @@ export class MembersService {
   ) {}
 
   async list(query: ListMembersQuery) {
+    await this.prisma.withRetry(() => syncAllMemberMemberships(this.prisma));
     const q = query.q?.trim();
     const todayDate = query.expiringSoon
       ? new Date(`${istDate(new Date())}T00:00:00.000Z`)
@@ -248,11 +342,7 @@ export class MembersService {
         OR: [
           { memberCode: { contains: q, mode: 'insensitive' } },
           { name: { contains: q, mode: 'insensitive' } },
-          { mobile: { contains: q } },
-          ...(q.replace(/[\s()-]/g, '') !== q &&
-          /\d{3}/.test(q.replace(/\D/g, ''))
-            ? [{ mobile: { contains: q.replace(/\D/g, '').replace(/^91(?=[6-9]\d{9}$)/, '') } }]
-            : []),
+          ...phoneSearchOrClauses(q),
         ],
       }),
     };
@@ -287,7 +377,8 @@ export class MembersService {
     };
   }
 
-  search(q?: string) {
+  async search(q?: string) {
+    await this.prisma.withRetry(() => syncAllMemberMemberships(this.prisma));
     const term = q?.trim();
     return this.prisma.withRetry(() =>
       this.prisma.member.findMany({
@@ -298,19 +389,7 @@ export class MembersService {
                 OR: [
                   { memberCode: { contains: term, mode: 'insensitive' } },
                   { name: { contains: term, mode: 'insensitive' } },
-                  { mobile: { contains: term } },
-                  ...(term.replace(/[\s()-]/g, '') !== term &&
-                  /\d{3}/.test(term.replace(/\D/g, ''))
-                    ? [
-                        {
-                          mobile: {
-                            contains: term
-                              .replace(/\D/g, '')
-                              .replace(/^91(?=[6-9]\d{9}$)/, ''),
-                          },
-                        },
-                      ]
-                    : []),
+                  ...phoneSearchOrClauses(term),
                 ],
               }
             : {}),
@@ -325,14 +404,20 @@ export class MembersService {
   }
 
   async get(id: string) {
+    await this.prisma.withRetry(() =>
+      syncMemberMembershipState(this.prisma, id),
+    );
     const member = await this.prisma.withRetry(() =>
       this.prisma.member.findUnique({
         where: { id },
         include: {
           membershipPlan: true,
           history: {
-            orderBy: { createdAt: 'desc' },
-            take: 50,
+            orderBy: [
+              { startDate: { sort: 'desc', nulls: 'last' } },
+              { createdAt: 'desc' },
+            ],
+            take: 100,
             include: {
               receipt: {
                 select: {
@@ -349,6 +434,21 @@ export class MembersService {
       }),
     );
     if (!member) throw new NotFoundException('Member not found');
+
+    const upcomingMemberships = member.history
+      .filter(
+        (h) => h.status === 'UPCOMING' && h.startDate !== null && h.expiryDate !== null,
+      )
+      .sort((a, b) => (ymdOf(a.startDate)! < ymdOf(b.startDate)! ? -1 : 1))
+      .map((h) => ({
+        id: h.id,
+        membershipPlanId: h.membershipPlanId,
+        planName: h.planName,
+        planCode: h.planCode,
+        startDate: h.startDate,
+        expiryDate: h.expiryDate,
+        status: h.status,
+      }));
 
     const receipts = await this.prisma.withRetry(() =>
       this.prisma.receipt.findMany({
@@ -380,6 +480,7 @@ export class MembersService {
 
     return {
       ...member,
+      upcomingMemberships,
       receipts,
     };
   }
@@ -451,11 +552,22 @@ export class MembersService {
             );
           }
 
+          const mobile = dto.mobile ? normalizeInternationalPhone(dto.mobile) : null;
+          if (mobile) {
+            const dup = await tx.member.findFirst({
+              where: { mobile: { in: phoneLookupVariants(mobile) } },
+              select: { id: true },
+            });
+            if (dup) {
+              throw new ConflictException(DUPLICATE_WHATSAPP_MESSAGE);
+            }
+          }
+
           const member = await tx.member.create({
             data: {
               memberCode,
               name: dto.name.trim(),
-              mobile: dto.mobile ? normalizeInternationalPhone(dto.mobile) : null,
+              mobile,
               email: dto.email?.trim().toLowerCase() || null,
               gender: dto.gender ?? null,
               dateOfBirth: dob,
@@ -480,6 +592,11 @@ export class MembersService {
                 priceCharged:
                   plan.pricingType === 'FIXED' ? plan.price : null,
                 eventType: 'ENROLLED',
+                status: classifyPeriodStatus(
+                  ymdOf(startDate),
+                  ymdOf(expiryDate),
+                  istDate(new Date()),
+                ),
                 startDate,
                 expiryDate,
                 notes: 'Initial registration',
@@ -493,7 +610,11 @@ export class MembersService {
       );
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
-        throw new ConflictException('This Member ID already exists.');
+        throw new ConflictException(
+          isDuplicateMobileError(e)
+            ? DUPLICATE_WHATSAPP_MESSAGE
+            : 'This Member ID already exists.',
+        );
       }
       throw e;
     }
@@ -594,17 +715,31 @@ export class MembersService {
                 ? null
                 : existing.archivedAt;
 
+          const nextMobile =
+            dto.mobile !== undefined
+              ? dto.mobile
+                ? normalizeInternationalPhone(dto.mobile)
+                : null
+              : existing.mobile;
+          if (nextMobile) {
+            const dup = await tx.member.findFirst({
+              where: {
+                id: { not: id },
+                mobile: { in: phoneLookupVariants(nextMobile) },
+              },
+              select: { id: true },
+            });
+            if (dup) {
+              throw new ConflictException(DUPLICATE_WHATSAPP_MESSAGE);
+            }
+          }
+
           const updated = await tx.member.update({
             where: { id },
             data: {
               memberCode,
               name: dto.name !== undefined ? dto.name.trim() : existing.name,
-              mobile:
-                dto.mobile !== undefined
-                  ? dto.mobile
-                    ? normalizeInternationalPhone(dto.mobile)
-                    : null
-                  : existing.mobile,
+              mobile: nextMobile,
               email:
                 dto.email !== undefined
                   ? dto.email?.trim().toLowerCase() || null
@@ -642,6 +777,11 @@ export class MembersService {
                 priceCharged:
                   loadedPlan.pricingType === 'FIXED' ? loadedPlan.price : null,
                 eventType: 'UPDATED',
+                status: classifyPeriodStatus(
+                  ymdOf(startDate),
+                  ymdOf(expiryDate),
+                  istDate(new Date()),
+                ),
                 startDate,
                 expiryDate,
                 notes: 'Plan updated from member profile',
@@ -655,7 +795,11 @@ export class MembersService {
       );
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
-        throw new ConflictException('This Member ID already exists.');
+        throw new ConflictException(
+          isDuplicateMobileError(e)
+            ? DUPLICATE_WHATSAPP_MESSAGE
+            : 'This Member ID already exists.',
+        );
       }
       throw e;
     }
@@ -667,7 +811,12 @@ export class MembersService {
 
     return this.prisma.$transaction(
       async (tx) => {
-        const planId = dto.membershipPlanId ?? existing.membershipPlanId;
+        await tx.$queryRaw`SELECT "id" FROM ${MEMBERS_TABLE} WHERE "id" = ${id}::uuid FOR UPDATE`;
+        const todayYmd = istDate(new Date());
+        await syncMemberMembershipState(tx, id, todayYmd);
+
+        const refreshed = await tx.member.findUniqueOrThrow({ where: { id } });
+        const planId = dto.membershipPlanId ?? refreshed.membershipPlanId;
         if (!planId) {
           throw new BadRequestException(
             'Select a membership plan to renew membership',
@@ -682,14 +831,21 @@ export class MembersService {
           );
         }
 
-        const todayUtc = parseDateColumn(istDate(new Date()), 'today');
-        const defaultStart =
-          existing.membershipExpiryDate && existing.membershipExpiryDate > todayUtc
-            ? existing.membershipExpiryDate
-            : todayUtc;
+        const queuedPeriods = await tx.membershipHistory.findMany({
+          where: {
+            memberId: id,
+            status: { in: ['ACTIVE', 'UPCOMING'] },
+            expiryDate: { not: null },
+          },
+          select: { expiryDate: true },
+        });
+        const defaultStartYmd = resolveScheduleAnchor(todayYmd, [
+          ymdOf(refreshed.membershipExpiryDate),
+          ...queuedPeriods.map((p) => ymdOf(p.expiryDate)),
+        ]);
         const startDate = dto.membershipStartDate
           ? parseDateColumn(dto.membershipStartDate, 'membershipStartDate')
-          : defaultStart;
+          : parseDateColumn(defaultStartYmd, 'membershipStartDate');
         const expiryDate = dto.membershipExpiryDate
           ? parseDateColumn(dto.membershipExpiryDate, 'membershipExpiryDate')
           : computeExpiryDate(startDate, plan.durationValue, plan.durationUnit);
@@ -700,34 +856,39 @@ export class MembersService {
           );
         }
 
-        const updated = await tx.member.update({
-          where: { id },
-          data: {
-            membershipPlanId: plan.id,
-            membershipPlanName: plan.name,
-            membershipStartDate: startDate,
-            membershipExpiryDate: expiryDate,
-            status: MemberStatus.ACTIVE,
-            archivedAt: null,
-          },
-          include: { membershipPlan: true },
-        });
+        const periodStatus = classifyPeriodStatus(
+          ymdOf(startDate),
+          ymdOf(expiryDate),
+          todayYmd,
+        );
 
         await tx.membershipHistory.create({
           data: {
-            memberId: updated.id,
+            memberId: id,
             membershipPlanId: plan.id,
             planName: plan.name,
             planCode: plan.planCode,
             priceCharged: plan.pricingType === 'FIXED' ? plan.price : null,
             eventType: 'RENEWED',
+            status: periodStatus,
             startDate,
             expiryDate,
             notes: dto.notes?.trim() || 'Membership renewed',
           },
         });
 
-        return updated;
+        if (refreshed.status === MemberStatus.ARCHIVED) {
+          await tx.member.update({
+            where: { id },
+            data: { status: MemberStatus.ACTIVE, archivedAt: null },
+          });
+        }
+        await syncMemberMembershipState(tx, id, todayYmd);
+
+        return tx.member.findUniqueOrThrow({
+          where: { id },
+          include: { membershipPlan: true },
+        });
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
@@ -752,41 +913,38 @@ export class MembersService {
     const today = istDate(new Date());
     const expired =
       existing.membershipExpiryDate &&
-      existing.membershipExpiryDate.toISOString().slice(0, 10) < today;
-    return this.prisma.member.update({
+      classifyPeriodStatus(
+        ymdOf(existing.membershipStartDate),
+        ymdOf(existing.membershipExpiryDate),
+        today,
+      ) === 'EXPIRED';
+    await this.prisma.member.update({
       where: { id },
       data: {
         status: expired ? MemberStatus.EXPIRED : MemberStatus.ACTIVE,
         archivedAt: null,
       },
+    });
+    await syncMemberMembershipState(this.prisma, id, today);
+    return this.prisma.member.findUniqueOrThrow({
+      where: { id },
       include: { membershipPlan: true },
     });
   }
 
   /** Minimal member lookup for front-desk billing (requires >= 2 search chars to prevent full dumps). */
-  searchForBilling(q?: string) {
+  async searchForBilling(q?: string) {
     const term = q?.trim() ?? '';
-    if (term.length < 2) return Promise.resolve([]);
-    return this.prisma.withRetry(() =>
+    if (term.length < 2) return [];
+    await this.prisma.withRetry(() => syncAllMemberMemberships(this.prisma));
+    const rows = await this.prisma.withRetry(() =>
       this.prisma.member.findMany({
         where: {
           status: { not: 'ARCHIVED' },
           OR: [
             { memberCode: { contains: term, mode: 'insensitive' } },
             { name: { contains: term, mode: 'insensitive' } },
-            { mobile: { contains: term } },
-            ...(term.replace(/[\s()-]/g, '') !== term &&
-            /\d{3}/.test(term.replace(/\D/g, ''))
-              ? [
-                  {
-                    mobile: {
-                      contains: term
-                        .replace(/\D/g, '')
-                        .replace(/^91(?=[6-9]\d{9}$)/, ''),
-                    },
-                  },
-                ]
-              : []),
+            ...phoneSearchOrClauses(term),
           ],
         },
         orderBy: [{ updatedAt: 'desc' }, { name: 'asc' }],
@@ -794,6 +952,7 @@ export class MembersService {
         select: BILLING_MEMBER_SELECT,
       }),
     );
+    return rows.map(mapBillingMember);
   }
 
   /** Creates a new member directly from Receipt Maker using configured atomic Member ID generation. */
@@ -809,16 +968,12 @@ export class MembersService {
           if (mobile) {
             const dup = await tx.member.findFirst({
               where: {
-                status: { not: 'ARCHIVED' },
                 mobile: { in: phoneLookupVariants(mobile) },
-                name: { equals: name, mode: 'insensitive' },
               },
-              select: { id: true, memberCode: true },
+              select: { id: true },
             });
             if (dup) {
-              throw new ConflictException(
-                'Member already exists. Select them from the list.',
-              );
+              throw new ConflictException(DUPLICATE_WHATSAPP_MESSAGE);
             }
           }
 
@@ -858,13 +1013,17 @@ export class MembersService {
               tx,
             );
           }
-          return member;
+          return mapBillingMember(member);
         },
         { maxWait: 10_000, timeout: 15_000 },
       );
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
-        throw new ConflictException('This Member ID already exists.');
+        throw new ConflictException(
+          isDuplicateMobileError(e)
+            ? DUPLICATE_WHATSAPP_MESSAGE
+            : 'This Member ID already exists.',
+        );
       }
       throw e;
     }

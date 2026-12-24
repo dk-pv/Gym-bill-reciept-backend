@@ -106,13 +106,21 @@ export function normalizeInternationalPhone(raw: string): string {
   return trimmed;
 }
 
+export const DUPLICATE_WHATSAPP_MESSAGE =
+  'This WhatsApp number is already registered with another member.';
+
+/** Compact international format for comparisons (e.g. "+91 9876543210" -> "+919876543210"). */
+export function compactInternationalPhone(raw: string): string {
+  return normalizeInternationalPhone(raw).replace(/[ -]/g, '');
+}
+
 /**
  * Returns storage variants covering both normalized international and legacy
  * compact/local representations so duplicate detection matches existing records.
  */
 export function phoneLookupVariants(raw: string): string[] {
   const normalized = normalizeInternationalPhone(raw);
-  const compact = normalized.replace(/[ -]/g, '');
+  const compact = compactInternationalPhone(raw);
   const variants = new Set<string>([raw.trim(), normalized, compact]);
   if (compact.startsWith('+91') && /^\+91[6-9]\d{9}$/.test(compact)) {
     const national = compact.slice(3);

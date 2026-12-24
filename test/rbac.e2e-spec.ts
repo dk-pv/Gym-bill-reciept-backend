@@ -252,7 +252,7 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
     await staff1
       .post('/api/v1/billing/members')
       .set(CSRF)
-      .send({ name: 'Staff Registered Member', mobile: '+91 9876543210' })
+      .send({ name: 'Staff Registered Member', mobile: '+91 9876500999' })
       .expect(201);
 
     await staff1.get('/api/v1/admin/dashboard').expect(403);
