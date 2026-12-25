@@ -1,7 +1,9 @@
 import {
   buildSequentialSchedule,
   classifyPeriodStatus,
+  resetMembershipSyncCache,
   resolveScheduleAnchor,
+  syncAllMemberMemberships,
 } from './membership-schedule.js';
 
 describe('membership scheduling', () => {
@@ -36,5 +38,89 @@ describe('membership scheduling', () => {
     expect(
       resolveScheduleAnchor('2026-12-24', ['2027-12-24', '2028-12-24']),
     ).toBe('2028-12-24');
+  });
+
+  it('coalesces concurrent bulk syncs, skips within TTL, and re-syncs immediately on IST rollover', async () => {
+    resetMembershipSyncCache();
+    let resolveBatch: (() => void) | undefined;
+    let execCount = 0;
+    const makeDb = () =>
+      ({
+        $executeRaw: async () => {
+          execCount += 1;
+          if (resolveBatch) {
+            await new Promise<void>((r) => {
+              resolveBatch = r;
+            });
+          }
+          return 0;
+        },
+      }) as unknown as Parameters<typeof syncAllMemberMemberships>[0];
+
+    const dbA = makeDb();
+    const dbB = makeDb();
+
+    // Concurrent calls for the same IST day coalesce into one batch (4 UPDATEs).
+    let release!: () => void;
+    const slowDb = {
+      $executeRaw: async () => {
+        execCount += 1;
+        await new Promise<void>((r) => {
+          release = r;
+        });
+        return 0;
+      },
+    } as unknown as Parameters<typeof syncAllMemberMemberships>[0];
+
+    const p1 = syncAllMemberMemberships(slowDb, '2026-12-24');
+    const p2 = syncAllMemberMemberships(slowDb, '2026-12-24');
+    await Promise.resolve();
+    release();
+    // Release subsequent statements in the 4-query sequence.
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setImmediate(r));
+      release();
+    }
+    await Promise.all([p1, p2]);
+    expect(execCount).toBe(4);
+
+    // Within TTL on the same IST day: skipped completely.
+    await syncAllMemberMemberships(slowDb, '2026-12-24');
+    expect(execCount).toBe(4);
+
+    // Rolling over to the next IST calendar date re-runs immediately.
+    execCount = 0;
+    await syncAllMemberMemberships(dbA, '2026-12-31');
+    expect(execCount).toBe(4);
+    await syncAllMemberMemberships(dbA, '2026-12-31');
+    expect(execCount).toBe(4);
+    await syncAllMemberMemberships(dbA, '2027-01-01');
+    expect(execCount).toBe(8);
+
+    // Separate Prisma client instance has isolated cache state.
+    await syncAllMemberMemberships(dbB, '2027-01-01');
+    expect(execCount).toBe(12);
+
+    // Forced sync bypasses TTL.
+    await syncAllMemberMemberships(dbA, '2027-01-01', { force: true });
+    expect(execCount).toBe(16);
+
+    // Transient error does not poison cache; next call retries immediately.
+    let shouldFail = true;
+    let errCalls = 0;
+    const flakyDb = {
+      $executeRaw: async () => {
+        errCalls += 1;
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error('transient');
+        }
+        return 0;
+      },
+    } as unknown as Parameters<typeof syncAllMemberMemberships>[0];
+    await expect(syncAllMemberMemberships(flakyDb, '2027-01-01')).rejects.toThrow('transient');
+    expect(errCalls).toBe(1);
+    await syncAllMemberMemberships(flakyDb, '2027-01-01');
+    expect(errCalls).toBe(5);
   });
 });

@@ -1,9 +1,29 @@
 import { createHmac } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 
+const MIN_JWT_SECRET_LENGTH = 32;
+
 function required(name: string): string {
   const value = process.env[name]?.trim();
   if (!value) throw new Error(`Missing required environment variable ${name}`);
+  return value;
+}
+
+function parseIntEnv(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
   return value;
 }
 
@@ -18,10 +38,10 @@ const list = (value: string) =>
 export class AppConfig {
   readonly isProduction = process.env.NODE_ENV === 'production';
   readonly isTest = process.env.NODE_ENV === 'test';
-  readonly port = Number(process.env.PORT ?? 4000);
+  readonly port = parseIntEnv('PORT', 4000, 1, 65_535);
   /**
-   * Interface to listen on. Phase 1 has no login, so the default is this PC only;
-   * set HOST=0.0.0.0 only behind an approved access-control layer (docs/DEPLOYMENT.md).
+   * Interface to listen on.
+   * Keep HOST=0.0.0.0 on Render behind authenticated APIs and CORS/CSRF checks (docs/DEPLOYMENT.md).
    */
   readonly host = process.env.HOST?.trim() || '127.0.0.1';
   /**
@@ -48,11 +68,11 @@ export class AppConfig {
     return this.corsOrigins.includes(normalized);
   }
   /** Number of reverse-proxy hops in front of the API (for client IPs and rate limits). */
-  readonly trustProxy = Number(process.env.TRUST_PROXY ?? 0);
+  readonly trustProxy = parseIntEnv('TRUST_PROXY', 0, 0, 10);
   /** API docs at /api/docs, only when asked for: they map every open route. */
   readonly swaggerEnabled = process.env.SWAGGER_ENABLED === 'true';
 
-  /** JWT signing secret for admin access tokens. Required outside test mode. */
+  /** JWT signing secret for admin access tokens. Required (32+ chars) outside test mode. */
   readonly jwtAccessSecret =
     process.env.JWT_ACCESS_SECRET?.trim() ||
     (this.isTest
@@ -64,9 +84,18 @@ export class AppConfig {
     createHmac('sha256', this.jwtAccessSecret)
       .update('bnb-admin-refresh-v1')
       .digest('hex');
-  readonly accessTtlSeconds = Number(process.env.JWT_ACCESS_TTL_SECONDS) || 900;
-  readonly refreshTtlSeconds =
-    Number(process.env.JWT_REFRESH_TTL_SECONDS) || 60 * 60 * 24 * 7;
+  readonly accessTtlSeconds = parseIntEnv(
+    'JWT_ACCESS_TTL_SECONDS',
+    900,
+    60,
+    86_400,
+  );
+  readonly refreshTtlSeconds = parseIntEnv(
+    'JWT_REFRESH_TTL_SECONDS',
+    60 * 60 * 24 * 7,
+    300,
+    60 * 60 * 24 * 30,
+  );
 
   /** HttpOnly cookie flags: cross-site Vercel -> Render requires SameSite=None; Secure in production. */
   readonly cookieSecure = process.env.COOKIE_SECURE
@@ -104,6 +133,21 @@ export class AppConfig {
     if (this.corsOrigins.includes('*')) {
       throw new Error(
         'CORS_ORIGINS must list exact origins; "*" would let any website write receipts',
+      );
+    }
+    if (!this.isTest && this.jwtAccessSecret.length < MIN_JWT_SECRET_LENGTH) {
+      throw new Error(
+        `JWT_ACCESS_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} characters long`,
+      );
+    }
+    const explicitRefresh = process.env.JWT_REFRESH_SECRET?.trim();
+    if (
+      !this.isTest &&
+      explicitRefresh &&
+      explicitRefresh.length < MIN_JWT_SECRET_LENGTH
+    ) {
+      throw new Error(
+        `JWT_REFRESH_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} characters long`,
       );
     }
   }

@@ -415,4 +415,10 @@ describe('receipt fonts', () => {
     expect(runs.at(-1)!.text).toBe('அருண்');
     expect(runs.at(-1)!.font.key).toBe('noto-sans-tamil');
   });
+
+  it('rejects cleanly when rendering a corrupt image buffer without hanging', async () => {
+    await expect(
+      renderReceiptPdf(receipt(), 'thermal', Buffer.from('not-a-valid-image')),
+    ).rejects.toThrow();
+  });
 });

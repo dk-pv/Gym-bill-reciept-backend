@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
   Injectable,
+  PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import sharp from 'sharp';
@@ -9,7 +10,19 @@ import { AppConfig } from '../config.js';
 
 export type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
 
-const MAX_BYTES = 500 * 1024; // 500 KB
+export interface ValidateImageOptions {
+  maxBytes?: number;
+  allowedTypes?: readonly SupportedImageMime[];
+  oversizedAsPayloadTooLarge?: boolean;
+  stripMetadata?: boolean;
+}
+
+const DEFAULT_MAX_BYTES = 500 * 1024; // 500 KB
+const DEFAULT_ALLOWED_TYPES: readonly SupportedImageMime[] = [
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+];
 const MAX_SIDE = 2000;
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -27,6 +40,33 @@ function detectMagic(data: Buffer): SupportedImageMime | undefined {
     data.subarray(8, 12).toString('ascii') === 'WEBP'
   ) {
     return 'image/webp';
+  }
+  return undefined;
+}
+
+/** Bounds-safe JPEG SOF dimension check to reject decompression bombs before libvips decoding. */
+function readJpegSofSize(data: Buffer): [number, number] | undefined {
+  let i = 2;
+  while (i + 4 <= data.length && data[i] === 0xff) {
+    const marker = data[i + 1];
+    if (marker === 0xff) {
+      i += 1;
+      continue;
+    }
+    if (marker === 0xd9 || marker === 0xda) return undefined;
+    if (
+      marker >= 0xc0 &&
+      marker <= 0xcf &&
+      marker !== 0xc4 &&
+      marker !== 0xc8 &&
+      marker !== 0xcc
+    ) {
+      if (i + 9 > data.length) return undefined;
+      return [data.readUInt16BE(i + 7), data.readUInt16BE(i + 5)];
+    }
+    const segLen = data.readUInt16BE(i + 2);
+    if (segLen < 2 || i + 2 + segLen > data.length) return undefined;
+    i += 2 + segLen;
   }
   return undefined;
 }
@@ -55,26 +95,59 @@ export class StorageService {
     );
   }
 
-  async validateImage(data: Buffer): Promise<{
+  async validateImage(
+    data: Buffer,
+    options?: ValidateImageOptions,
+  ): Promise<{
     contentType: SupportedImageMime;
     sha256: string;
     sizeBytes: number;
+    buffer: Buffer;
   }> {
+    const maxBytes = options?.maxBytes ?? DEFAULT_MAX_BYTES;
+    const allowedTypes = options?.allowedTypes ?? DEFAULT_ALLOWED_TYPES;
+    const oversizedAsPayloadTooLarge =
+      options?.oversizedAsPayloadTooLarge ?? false;
+    const stripMetadata = options?.stripMetadata ?? true;
+    const kb = Math.round(maxBytes / 1024);
+    const typeLabel = allowedTypes
+      .map((t) =>
+        t === 'image/png'
+          ? 'PNG'
+          : t === 'image/jpeg'
+            ? 'JPG, JPEG'
+            : 'WebP',
+      )
+      .join(', ');
+
     if (!Buffer.isBuffer(data) || data.length === 0) {
       throw new UnsupportedMediaTypeException(
-        'Upload a PNG, JPG, JPEG, or WebP image (up to 500 KB)',
+        `Upload a ${typeLabel} image (up to ${kb} KB)`,
       );
     }
-    if (data.length > MAX_BYTES) {
+    if (data.length > maxBytes) {
+      if (oversizedAsPayloadTooLarge) {
+        throw new PayloadTooLargeException(
+          `Image must be ${kb} KB or smaller`,
+        );
+      }
       throw new UnsupportedMediaTypeException(
-        'Image must be 500 KB or smaller',
+        `Image must be ${kb} KB or smaller`,
       );
     }
     const magic = detectMagic(data);
-    if (!magic) {
+    if (!magic || !allowedTypes.includes(magic)) {
       throw new UnsupportedMediaTypeException(
-        'Only PNG, JPG, JPEG, and WebP images are supported',
+        `Only ${typeLabel} images are supported`,
       );
+    }
+    if (magic === 'image/jpeg') {
+      const sof = readJpegSofSize(data);
+      if (sof && (sof[0] === 0 || sof[1] === 0 || sof[0] > MAX_SIDE || sof[1] > MAX_SIDE)) {
+        throw new UnsupportedMediaTypeException(
+          `Image dimensions must be valid and at most ${MAX_SIDE} x ${MAX_SIDE} pixels`,
+        );
+      }
     }
     let meta: Awaited<ReturnType<ReturnType<typeof sharp>['metadata']>>;
     try {
@@ -92,20 +165,85 @@ export class StorageService {
       meta.height > MAX_SIDE
     ) {
       throw new UnsupportedMediaTypeException(
-        'Image dimensions must be valid and at most 2000 x 2000 pixels',
+        `Image dimensions must be valid and at most ${MAX_SIDE} x ${MAX_SIDE} pixels`,
       );
     }
+
+    let output = data;
+    if (stripMetadata) {
+      try {
+        output = await this.encodeSanitized(data, magic, maxBytes);
+      } catch (err) {
+        if (
+          err instanceof PayloadTooLargeException ||
+          err instanceof UnsupportedMediaTypeException
+        ) {
+          throw err;
+        }
+        throw new BadRequestException('The uploaded image file is invalid');
+      }
+      if (output.length > maxBytes) {
+        if (oversizedAsPayloadTooLarge) {
+          throw new PayloadTooLargeException(
+            `Image must be ${kb} KB or smaller`,
+          );
+        }
+        throw new UnsupportedMediaTypeException(
+          `Image must be ${kb} KB or smaller`,
+        );
+      }
+    }
+
     return {
       contentType: magic,
-      sha256: sha256Hex(data),
-      sizeBytes: data.length,
+      sha256: sha256Hex(output),
+      sizeBytes: output.length,
+      buffer: output,
     };
+  }
+
+  /**
+   * Re-encodes image pixels without calling `.withMetadata()` so EXIF/XMP/IPTC/GPS
+   * metadata are stripped while EXIF orientation is baked into pixel order and
+   * PNG/WebP transparency is preserved.
+   */
+  private async encodeSanitized(
+    data: Buffer,
+    contentType: SupportedImageMime,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    if (contentType === 'image/png') {
+      return sharp(data, { failOn: 'error' })
+        .rotate()
+        .png({ compressionLevel: 9 })
+        .toBuffer();
+    }
+    if (contentType === 'image/jpeg') {
+      const q90 = await sharp(data, { failOn: 'error' })
+        .rotate()
+        .jpeg({ quality: 90, mozjpeg: false })
+        .toBuffer();
+      if (q90.length <= maxBytes) return q90;
+      return sharp(data, { failOn: 'error' })
+        .rotate()
+        .jpeg({ quality: 82, mozjpeg: false })
+        .toBuffer();
+    }
+    const q90 = await sharp(data, { failOn: 'error' })
+      .rotate()
+      .webp({ quality: 90 })
+      .toBuffer();
+    if (q90.length <= maxBytes) return q90;
+    return sharp(data, { failOn: 'error' })
+      .rotate()
+      .webp({ quality: 82 })
+      .toBuffer();
   }
 
   /** Converts WebP bytes to PNG for pdfkit, leaving PNG/JPEG untouched. */
   async toPdfDrawable(data: Buffer, contentType: string): Promise<Buffer> {
     if (contentType === 'image/webp') {
-      return sharp(data).png().toBuffer();
+      return sharp(data, { failOn: 'error' }).png().toBuffer();
     }
     return data;
   }
@@ -155,8 +293,14 @@ export class StorageService {
     return Buffer.from(await res.arrayBuffer());
   }
 
+  /** Best-effort removal of an orphaned object after a failed upload transaction. */
+  async deleteObject(storageKey: string): Promise<void> {
+    if (!this.usesObjectStorage) return;
+    await this.s3Request('DELETE', storageKey);
+  }
+
   private async s3Request(
-    method: 'PUT' | 'GET',
+    method: 'PUT' | 'GET' | 'DELETE',
     key: string,
     body?: Buffer,
     contentType?: string,
@@ -217,6 +361,7 @@ export class StorageService {
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`Object storage ${method} failed (${res.status})`);
     }
     return res;

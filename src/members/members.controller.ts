@@ -485,7 +485,7 @@ export class MembersService {
     };
   }
 
-  async create(dto: CreateMemberDto) {
+  async create(dto: CreateMemberDto, actor?: AuthenticatedAdmin) {
     const dob = dto.dateOfBirth
       ? parseDateColumn(dto.dateOfBirth, 'dateOfBirth')
       : null;
@@ -604,6 +604,24 @@ export class MembersService {
             });
           }
 
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'MEMBER_CREATED',
+                targetType: 'member',
+                targetId: member.id,
+                summary: `Created member ${member.memberCode} (${member.name})`,
+                metadata: {
+                  memberCode: member.memberCode,
+                  status: member.status,
+                  ...(plan ? { membershipPlanId: plan.id } : {}),
+                },
+              },
+              tx,
+            );
+          }
+
           return member;
         },
         { maxWait: 10_000, timeout: 15_000 },
@@ -620,7 +638,7 @@ export class MembersService {
     }
   }
 
-  async update(id: string, dto: UpdateMemberDto) {
+  async update(id: string, dto: UpdateMemberDto, actor?: AuthenticatedAdmin) {
     const existing = await this.prisma.member.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Member not found');
 
@@ -789,6 +807,27 @@ export class MembersService {
             });
           }
 
+          if (actor) {
+            const changedFields = Object.keys(dto).filter(
+              (k) => dto[k as keyof UpdateMemberDto] !== undefined,
+            );
+            await this.audit.record(
+              {
+                actor,
+                action: 'MEMBER_UPDATED',
+                targetType: 'member',
+                targetId: updated.id,
+                summary: `Updated member ${updated.memberCode} (${updated.name})`,
+                metadata: {
+                  memberCode: updated.memberCode,
+                  status: updated.status,
+                  changedFields,
+                },
+              },
+              tx,
+            );
+          }
+
           return updated;
         },
         { maxWait: 10_000, timeout: 15_000 },
@@ -805,7 +844,7 @@ export class MembersService {
     }
   }
 
-  async renew(id: string, dto: RenewMemberDto) {
+  async renew(id: string, dto: RenewMemberDto, actor?: AuthenticatedAdmin) {
     const existing = await this.prisma.member.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Member not found');
 
@@ -885,29 +924,67 @@ export class MembersService {
         }
         await syncMemberMembershipState(tx, id, todayYmd);
 
-        return tx.member.findUniqueOrThrow({
+        const renewed = await tx.member.findUniqueOrThrow({
           where: { id },
           include: { membershipPlan: true },
         });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'MEMBER_RENEWED',
+              targetType: 'member',
+              targetId: renewed.id,
+              summary: `Renewed membership for ${renewed.memberCode} (${plan.name})`,
+              metadata: {
+                memberCode: renewed.memberCode,
+                planName: plan.name,
+                startDate: ymdOf(startDate),
+                expiryDate: ymdOf(expiryDate),
+              },
+            },
+            tx,
+          );
+        }
+        return renewed;
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
   }
 
-  async archive(id: string) {
+  async archive(id: string, actor?: AuthenticatedAdmin) {
     const existing = await this.prisma.member.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Member not found');
-    return this.prisma.member.update({
-      where: { id },
-      data: {
-        status: MemberStatus.ARCHIVED,
-        archivedAt: existing.archivedAt ?? new Date(),
+    return this.prisma.$transaction(
+      async (tx) => {
+        const archived = await tx.member.update({
+          where: { id },
+          data: {
+            status: MemberStatus.ARCHIVED,
+            archivedAt: existing.archivedAt ?? new Date(),
+          },
+          include: { membershipPlan: true },
+        });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'MEMBER_ARCHIVED',
+              targetType: 'member',
+              targetId: archived.id,
+              summary: `Archived member ${archived.memberCode} (${archived.name})`,
+              metadata: { memberCode: archived.memberCode },
+            },
+            tx,
+          );
+        }
+        return archived;
       },
-      include: { membershipPlan: true },
-    });
+      { maxWait: 10_000, timeout: 15_000 },
+    );
   }
 
-  async restore(id: string) {
+  async restore(id: string, actor?: AuthenticatedAdmin) {
     const existing = await this.prisma.member.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Member not found');
     const today = istDate(new Date());
@@ -918,18 +995,40 @@ export class MembersService {
         ymdOf(existing.membershipExpiryDate),
         today,
       ) === 'EXPIRED';
-    await this.prisma.member.update({
-      where: { id },
-      data: {
-        status: expired ? MemberStatus.EXPIRED : MemberStatus.ACTIVE,
-        archivedAt: null,
+    return this.prisma.$transaction(
+      async (tx) => {
+        await tx.member.update({
+          where: { id },
+          data: {
+            status: expired ? MemberStatus.EXPIRED : MemberStatus.ACTIVE,
+            archivedAt: null,
+          },
+        });
+        await syncMemberMembershipState(tx, id, today);
+        const restored = await tx.member.findUniqueOrThrow({
+          where: { id },
+          include: { membershipPlan: true },
+        });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'MEMBER_RESTORED',
+              targetType: 'member',
+              targetId: restored.id,
+              summary: `Restored member ${restored.memberCode} (${restored.name})`,
+              metadata: {
+                memberCode: restored.memberCode,
+                status: restored.status,
+              },
+            },
+            tx,
+          );
+        }
+        return restored;
       },
-    });
-    await syncMemberMembershipState(this.prisma, id, today);
-    return this.prisma.member.findUniqueOrThrow({
-      where: { id },
-      include: { membershipPlan: true },
-    });
+      { maxWait: 10_000, timeout: 15_000 },
+    );
   }
 
   /** Minimal member lookup for front-desk billing (requires >= 2 search chars to prevent full dumps). */
@@ -1052,16 +1151,17 @@ export class MembersController {
   }
 
   @Post()
-  create(@Body() dto: CreateMemberDto) {
-    return this.members.create(dto);
+  create(@Body() dto: CreateMemberDto, @Req() req?: AuthenticatedRequest) {
+    return this.members.create(dto, req?.admin);
   }
 
   @Patch(':id')
   update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMemberDto,
+    @Req() req?: AuthenticatedRequest,
   ) {
-    return this.members.update(id, dto);
+    return this.members.update(id, dto, req?.admin);
   }
 
   @Post(':id/renew')
@@ -1069,20 +1169,27 @@ export class MembersController {
   renew(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: RenewMemberDto,
+    @Req() req?: AuthenticatedRequest,
   ) {
-    return this.members.renew(id, dto);
+    return this.members.renew(id, dto, req?.admin);
   }
 
   @Post(':id/archive')
   @HttpCode(200)
-  archive(@Param('id', ParseUUIDPipe) id: string) {
-    return this.members.archive(id);
+  archive(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    return this.members.archive(id, req?.admin);
   }
 
   @Post(':id/restore')
   @HttpCode(200)
-  restore(@Param('id', ParseUUIDPipe) id: string) {
-    return this.members.restore(id);
+  restore(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    return this.members.restore(id, req?.admin);
   }
 }
 

@@ -191,7 +191,7 @@ describe('databaseProblem, pool configuration & transient recovery', () => {
     const origJwt = process.env.JWT_ACCESS_SECRET;
     process.env.DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:5432/test';
     process.env.CORS_ORIGINS = 'http://localhost:3000';
-    process.env.JWT_ACCESS_SECRET = 'test-secret-0123456789abcdef';
+    process.env.JWT_ACCESS_SECRET = 'test-secret-0123456789abcdef01234567';
     const prisma = new PrismaService(new AppConfig());
     const pool = (prisma as unknown as { pool: { ended: boolean } }).pool;
 
@@ -256,12 +256,52 @@ describe('databaseProblem, pool configuration & transient recovery', () => {
         ),
       ).rejects.toThrow();
       expect(nonTransientCalls).toBe(1);
+
+      // Idempotent shutdown marks shuttingDown and prevents retry loops during teardown.
+      await Promise.all([prisma.onModuleDestroy(), prisma.onModuleDestroy()]);
+      expect(prisma.isShuttingDown).toBe(true);
+      let postShutdownCalls = 0;
+      await expect(
+        prisma.withRetry(
+          async () => {
+            postShutdownCalls++;
+            throw new Error('Connection terminated unexpectedly');
+          },
+          2,
+          1,
+        ),
+      ).rejects.toThrow();
+      expect(postShutdownCalls).toBe(1);
     } finally {
       process.env.DATABASE_URL = origUrl;
       process.env.CORS_ORIGINS = origCors;
       process.env.JWT_ACCESS_SECRET = origJwt;
       await prisma.onModuleDestroy();
       expect(pool.ended).toBe(true);
+    }
+  });
+
+  it('fails fast on schemaStatus({ retries: 0 }) when the database is unreachable', async () => {
+    const origUrl = process.env.DATABASE_URL;
+    const origCors = process.env.CORS_ORIGINS;
+    const origJwt = process.env.JWT_ACCESS_SECRET;
+    process.env.DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:5432/test';
+    process.env.CORS_ORIGINS = 'http://localhost:3000';
+    process.env.JWT_ACCESS_SECRET = 'test-secret-0123456789abcdef01234567';
+    const prisma = new PrismaService(new AppConfig());
+    let calls = 0;
+    prisma.$queryRaw = (() => {
+      calls++;
+      return Promise.reject(new Error('Connection terminated unexpectedly'));
+    }) as unknown as PrismaService['$queryRaw'];
+    try {
+      await expect(prisma.schemaStatus({ retries: 0 })).rejects.toThrow();
+      expect(calls).toBe(1);
+    } finally {
+      process.env.DATABASE_URL = origUrl;
+      process.env.CORS_ORIGINS = origCors;
+      process.env.JWT_ACCESS_SECRET = origJwt;
+      await prisma.onModuleDestroy();
     }
   });
 });

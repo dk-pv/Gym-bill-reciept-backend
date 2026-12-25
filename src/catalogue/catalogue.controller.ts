@@ -23,6 +23,7 @@ import {
   Matches,
   MaxLength,
 } from 'class-validator';
+import { AuditService } from '../audit/audit.module.js';
 import {
   AdminAuthGuard,
   type AuthenticatedRequest,
@@ -61,6 +62,7 @@ export class CatalogueController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly authGuard: AdminAuthGuard,
+    private readonly audit: AuditService,
   ) {}
 
   /** Active items for billing; pass includeInactive=true (admin only) for management.
@@ -137,9 +139,36 @@ export class CatalogueController {
 
   @Post()
   @Roles('ADMIN')
-  async create(@Body() dto: CreateCatalogueItemDto) {
+  async create(
+    @Body() dto: CreateCatalogueItemDto,
+    @Req() req?: AuthenticatedRequest,
+  ) {
     try {
-      return await this.prisma.catalogueItem.create({ data: dto });
+      const actor = req?.admin;
+      return await this.prisma.$transaction(
+        async (tx) => {
+          const item = await tx.catalogueItem.create({ data: dto });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'CATALOGUE_CREATED',
+                targetType: 'catalogue_item',
+                targetId: item.id,
+                summary: `Created catalogue item "${item.name}"`,
+                metadata: {
+                  name: item.name,
+                  price: item.price.toString(),
+                  active: item.active,
+                },
+              },
+              tx,
+            );
+          }
+          return item;
+        },
+        { maxWait: 10_000, timeout: 15_000 },
+      );
     } catch (e) {
       if (isPrismaError(e, 'P2002'))
         throw new ConflictException('An item with this name already exists');
@@ -154,6 +183,7 @@ export class CatalogueController {
   async update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCatalogueItemDto,
+    @Req() req?: AuthenticatedRequest,
   ) {
     // PartialType makes fields optional, which in class-validator also lets null through.
     const cleared = (['name', 'price', 'gstRate', 'active'] as const).filter(
@@ -162,9 +192,17 @@ export class CatalogueController {
     if (cleared.length) {
       throw new BadRequestException(`${cleared.join(', ')} cannot be null`);
     }
+    const actor = req?.admin;
+    const changedFields = Object.keys(dto).filter(
+      (k) => dto[k as keyof UpdateCatalogueItemDto] !== undefined,
+    );
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          const previous = await tx.catalogueItem.findUnique({
+            where: { id },
+            select: { price: true, active: true },
+          });
           const updated = await tx.catalogueItem.update({
             where: { id },
             data: dto,
@@ -189,6 +227,30 @@ export class CatalogueController {
                   : {}),
               },
             });
+          }
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'CATALOGUE_UPDATED',
+                targetType: 'catalogue_item',
+                targetId: updated.id,
+                summary: `Updated catalogue item "${updated.name}"`,
+                metadata: {
+                  name: updated.name,
+                  changedFields,
+                  ...(previous
+                    ? {
+                        previousPrice: previous.price.toString(),
+                        previousActive: previous.active,
+                      }
+                    : {}),
+                  price: updated.price.toString(),
+                  active: updated.active,
+                },
+              },
+              tx,
+            );
           }
           return updated;
         },

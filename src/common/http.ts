@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   type ArgumentsHost,
   CanActivate,
@@ -9,21 +10,68 @@ import {
   Logger,
 } from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
-import type { Request } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { AppConfig } from '../config.js';
 import { databaseProblem } from '../database/prisma.service.js';
+import { Prisma } from '../generated/prisma/client.js';
 
 export const CSRF_HEADER = 'x-csrf-protection';
+export const REQUEST_ID_HEADER = 'x-request-id';
+const SAFE_REQUEST_ID = /^[A-Za-z0-9._-]{1,64}$/;
+const SLOW_REQUEST_MS = 1_000;
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const HTTP_LOG = new Logger('HTTP');
+
+export type RequestWithId = Request & { requestId?: string };
 
 /**
- * Cross-site request defence. Phase 1 has no login, so any web page open in the front
- * desk browser could otherwise send write requests to the API. Requests that change data
- * must carry a custom header (HTML forms cannot send one, and cross-origin scripts trigger
- * a CORS preflight that only CORS_ORIGINS pass), and a browser-sent Origin must be allowed.
- *
- * This is NOT access control: anything that can reach the API directly can still call it.
- * See docs/DEPLOYMENT.md ("Access control") and docs/FUTURE-LOGIN.md.
+ * Assigns a safe correlation ID to every request/response and logs only errors
+ * (status >= 400) or slow requests (>= 1s) without query strings, bodies, cookies,
+ * Authorization headers, or personal data.
+ */
+export function requestCorrelationMiddleware(
+  req: RequestWithId,
+  res: Response,
+  next: NextFunction,
+) {
+  const incoming = req.get(REQUEST_ID_HEADER)?.trim();
+  const requestId =
+    incoming && SAFE_REQUEST_ID.test(incoming) ? incoming : randomUUID();
+  req.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
+  const startedAt = process.hrtime.bigint();
+
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
+    const status = res.statusCode;
+    const route =
+      (req as { route?: { path?: string } }).route?.path ??
+      req.path ??
+      '(unknown)';
+    if (status >= 500) {
+      HTTP_LOG.error(
+        `[${requestId}] ${req.method} ${route} -> ${status} (${durationMs.toFixed(1)}ms)`,
+      );
+    } else if (status >= 400 && !route.endsWith('/health')) {
+      HTTP_LOG.warn(
+        `[${requestId}] ${req.method} ${route} -> ${status} (${durationMs.toFixed(1)}ms)`,
+      );
+    } else if (durationMs >= SLOW_REQUEST_MS) {
+      HTTP_LOG.warn(
+        `[${requestId}] slow ${req.method} ${route} -> ${status} (${durationMs.toFixed(1)}ms)`,
+      );
+    }
+  });
+
+  next();
+}
+
+/**
+ * Cross-site request defence. Requests that change data must carry the custom
+ * `x-csrf-protection: 1` header (HTML forms cannot send one, and cross-origin
+ * scripts trigger a CORS preflight that only configured `CORS_ORIGINS` pass),
+ * and any browser-sent `Origin` must match the exact allowlist.
+ * Works alongside `AdminAuthGuard` (HttpOnly JWT session cookies and RBAC).
  */
 @Injectable()
 export class CsrfGuard implements CanActivate {
@@ -64,8 +112,9 @@ export function describeError(e: unknown): string {
 }
 
 /**
- * Unexpected errors: a log line without personal data, and for the client a plain 500, or a 503
- * that says what to fix when the database is unreachable or not set up (tables missing).
+ * Unexpected errors: a log line without personal data, and for the client a plain 500, a safe
+ * mapped status for uncaught Prisma constraint errors, or a 503 that says what to fix when the
+ * database is unreachable or not set up (tables missing).
  */
 @Catch()
 export class QuietErrorsFilter extends BaseExceptionFilter {
@@ -76,10 +125,42 @@ export class QuietErrorsFilter extends BaseExceptionFilter {
     // The route pattern, never the URL: a search query can hold a member's name.
     const req = host
       .switchToHttp()
-      .getRequest<{ method?: string; route?: { path?: string } }>();
+      .getRequest<{ method?: string; route?: { path?: string }; requestId?: string }>();
+    const reqPrefix = req.requestId ? `[${req.requestId}] ` : '';
+
+    if (e instanceof Prisma.PrismaClientKnownRequestError) {
+      if (e.code === 'P2002') {
+        this.log.warn(`${reqPrefix}${req.method} ${req.route?.path ?? '(no route)'} conflict (P2002)`);
+        return super.catch(
+          new HttpException(
+            { statusCode: 409, message: 'A record with these details already exists.' },
+            409,
+          ),
+          host,
+        );
+      }
+      if (e.code === 'P2025') {
+        this.log.warn(`${reqPrefix}${req.method} ${req.route?.path ?? '(no route)'} not found (P2025)`);
+        return super.catch(
+          new HttpException({ statusCode: 404, message: 'Record not found.' }, 404),
+          host,
+        );
+      }
+      if (e.code === 'P2003') {
+        this.log.warn(`${reqPrefix}${req.method} ${req.route?.path ?? '(no route)'} reference error (P2003)`);
+        return super.catch(
+          new HttpException(
+            { statusCode: 400, message: 'Referenced record is invalid or still in use.' },
+            400,
+          ),
+          host,
+        );
+      }
+    }
+
     const problem = databaseProblem(e);
     this.log.error(
-      `${req.method} ${req.route?.path ?? '(no route)'} failed: ${problem?.log ?? describeError(e)}`,
+      `${reqPrefix}${req.method} ${req.route?.path ?? '(no route)'} failed: ${problem?.log ?? describeError(e)}`,
     );
     super.catch(
       problem

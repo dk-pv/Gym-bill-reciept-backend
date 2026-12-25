@@ -363,20 +363,19 @@ export class ReceiptsService {
             typeof buildSequentialSchedule<(typeof fixedUnits)[number]>
           > = [];
           if (fixedUnits.length > 0) {
-            const [memberDates, queuedPeriods] = await Promise.all([
-              tx.member.findUnique({
-                where: { id: linkedMember.id },
-                select: { membershipExpiryDate: true },
-              }),
-              tx.membershipHistory.findMany({
-                where: {
-                  memberId: linkedMember.id,
-                  status: { in: ['ACTIVE', 'UPCOMING'] },
-                  expiryDate: { not: null },
-                },
-                select: { expiryDate: true },
-              }),
-            ]);
+            // Sequential within tx so one pg.Client never executes overlapping queries.
+            const memberDates = await tx.member.findUnique({
+              where: { id: linkedMember.id },
+              select: { membershipExpiryDate: true },
+            });
+            const queuedPeriods = await tx.membershipHistory.findMany({
+              where: {
+                memberId: linkedMember.id,
+                status: { in: ['ACTIVE', 'UPCOMING'] },
+                expiryDate: { not: null },
+              },
+              select: { expiryDate: true },
+            });
             const anchorYmd = resolveScheduleAnchor(todayYmd, [
               ymdOf(memberDates?.membershipExpiryDate),
               ...queuedPeriods.map((p) => ymdOf(p.expiryDate)),

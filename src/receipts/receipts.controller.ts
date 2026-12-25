@@ -13,11 +13,21 @@ import {
   Post,
   Query,
   Req,
+  Res,
   StreamableFile,
 } from '@nestjs/common';
 import { ApiHeader, ApiProduces, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import type { Response } from 'express';
 import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
 import { ReceiptsService } from './receipts.service.js';
+import {
+  ConcurrencyLimiter,
+  MAX_CONCURRENT_PDF_RENDERS,
+  PDF_RATE_LIMIT,
+  PDF_RATE_TTL_MS,
+  PDF_RETRY_AFTER_SECONDS,
+} from './pdf-limiter.js';
 import { PdfFormat, renderReceiptPdf } from './receipt-pdf.js';
 import { FontsController } from './receipt-fonts.js';
 import {
@@ -51,6 +61,10 @@ const IdempotencyHeader = () =>
 @Controller('receipts')
 @Roles('ADMIN', 'STAFF')
 export class ReceiptsController {
+  private readonly pdfLimiter = new ConcurrencyLimiter(
+    MAX_CONCURRENT_PDF_RENDERS,
+  );
+
   constructor(private readonly receipts: ReceiptsService) {}
 
   /** Calculates totals for the billing screen without saving anything. */
@@ -91,21 +105,27 @@ export class ReceiptsController {
 
   /** The receipt as a PDF, for download, printing or WhatsApp sharing. */
   @Get(':id/pdf')
+  @Throttle({ default: { limit: PDF_RATE_LIMIT, ttl: PDF_RATE_TTL_MS } })
   @ApiProduces('application/pdf')
   @ApiQuery({ name: 'format', enum: ['a4', 'thermal'], required: false })
   async pdf(
     @Param('id', ParseUUIDPipe) id: string,
     @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) res: Response,
     @Query('format') format?: string,
   ) {
     if (format !== undefined && format !== 'a4' && format !== 'thermal') {
       throw new BadRequestException('format must be a4 or thermal');
     }
     const receipt = await this.receipts.getForUser(id, req.admin!);
-    const pdf = await renderReceiptPdf(
-      receipt,
-      (format ?? 'thermal') as PdfFormat,
-      await this.receipts.receiptImages(receipt),
+    const pdf = await this.pdfLimiter.run(
+      async () =>
+        renderReceiptPdf(
+          receipt,
+          (format ?? 'thermal') as PdfFormat,
+          await this.receipts.receiptImages(receipt),
+        ),
+      () => res.setHeader('Retry-After', PDF_RETRY_AFTER_SECONDS),
     );
     return new StreamableFile(pdf, {
       type: 'application/pdf',

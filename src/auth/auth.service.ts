@@ -1,8 +1,11 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
+  OnModuleDestroy,
   OnModuleInit,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -10,8 +13,13 @@ import { hash, verify } from '@node-rs/argon2';
 import type { CookieOptions, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { AuditService } from '../audit/audit.module.js';
+import { describeError } from '../common/http.js';
+import { STRONG_PASSWORD_PATTERN } from '../common/password.js';
 import { AppConfig } from '../config.js';
-import { PrismaService } from '../database/prisma.service.js';
+import {
+  databaseProblem,
+  PrismaService,
+} from '../database/prisma.service.js';
 import type { AdminRole } from '../generated/prisma/enums.js';
 import {
   ACCESS_COOKIE,
@@ -19,6 +27,7 @@ import {
   type AuthenticatedAdmin,
   REFRESH_COOKIE,
 } from './auth.guard.js';
+import { LoginBackoffTracker } from './login-backoff.js';
 
 interface RefreshTokenPayload {
   sub: string;
@@ -44,9 +53,15 @@ const sha256 = (value: string) =>
 const sameHash = (a: string, b: string) =>
   a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
+export const SESSION_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const SESSION_PRUNE_INTERVAL_MS = 60 * 60_000;
+
 @Injectable()
-export class AuthService implements OnModuleInit {
+export class AuthService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger('Auth');
+  private readonly loginBackoff = new LoginBackoffTracker();
+  private lastSessionPruneAt = 0;
+  private activePrune: Promise<number> | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -54,9 +69,59 @@ export class AuthService implements OnModuleInit {
     private readonly audit: AuditService,
   ) {}
 
+  async onModuleDestroy(): Promise<void> {
+    if (this.activePrune) {
+      await this.activePrune.catch(() => 0);
+    }
+  }
+
+  resetLoginBackoff(): void {
+    this.loginBackoff.clear();
+  }
+
+  /** Deletes sessions expired or revoked more than 30 days ago; preserves active and recent sessions. */
+  async pruneExpiredSessions(now = new Date()): Promise<number> {
+    const cutoff = new Date(now.getTime() - SESSION_RETENTION_MS);
+    const { count } = await this.prisma.adminSession.deleteMany({
+      where: {
+        OR: [{ expiresAt: { lt: cutoff } }, { revokedAt: { lt: cutoff } }],
+      },
+    });
+    return count;
+  }
+
+  private maybePruneExpiredSessions(now: Date): void {
+    const nowMs = now.getTime();
+    if (
+      this.prisma.isShuttingDown ||
+      this.activePrune ||
+      nowMs - this.lastSessionPruneAt < SESSION_PRUNE_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.lastSessionPruneAt = nowMs;
+    const task = this.pruneExpiredSessions(now)
+      .then((count) => {
+        if (count > 0) this.log.log(`Pruned ${count} expired/revoked session(s)`);
+        return count;
+      })
+      .catch((e: unknown) => {
+        const problem = databaseProblem(e);
+        this.log.warn(
+          `Failed to prune expired/revoked sessions: ${problem?.log ?? describeError(e)}`,
+        );
+        return 0;
+      })
+      .finally(() => {
+        if (this.activePrune === task) this.activePrune = null;
+      });
+    this.activePrune = task;
+  }
+
   /**
    * Optional controlled bootstrap for initial deployment: creates the first ADMIN account
    * only when ADMIN_EMAIL and ADMIN_PASSWORD are provided and no admins exist yet.
+   * Never logs passwords, hashes, or raw email addresses.
    */
   async onModuleInit() {
     const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();
@@ -65,13 +130,34 @@ export class AuthService implements OnModuleInit {
     try {
       const count = await this.prisma.adminUser.count();
       if (count > 0) return;
+      if (email.length > 160 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        this.log.warn(
+          'Initial admin bootstrap skipped: ADMIN_EMAIL is not a valid email address',
+        );
+        return;
+      }
+      if (!STRONG_PASSWORD_PATTERN.test(password)) {
+        this.log.warn(
+          'Initial admin bootstrap skipped: ADMIN_PASSWORD does not meet password requirements (8+ chars, uppercase, lowercase, and a number)',
+        );
+        return;
+      }
       const passwordHash = await this.hashPassword(password);
       await this.prisma.adminUser.create({
-        data: { fullName: 'Admin', email, passwordHash, role: 'ADMIN', active: true },
+        data: {
+          fullName: 'Admin',
+          email,
+          passwordHash,
+          role: 'ADMIN',
+          active: true,
+        },
       });
-      this.log.log(`Seeded initial admin user "${email}"`);
-    } catch {
-      // Ignored if database is unreachable or unmigrated at boot; startupCheck reports it.
+      this.log.log('Initial admin bootstrap created the first ADMIN account');
+    } catch (e) {
+      const problem = databaseProblem(e);
+      this.log.warn(
+        `Initial admin bootstrap failed: ${problem?.log ?? describeError(e)}`,
+      );
     }
   }
 
@@ -85,6 +171,15 @@ export class AuthService implements OnModuleInit {
 
   async login(rawEmail: string, password: string, res: Response) {
     const email = rawEmail.trim().toLowerCase();
+    const backoff = this.loginBackoff.check(email);
+    if (backoff.blocked) {
+      res.setHeader('Retry-After', String(backoff.retryAfterSeconds));
+      throw new HttpException(
+        'Too many failed sign-in attempts. Please try again later.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
     const admin = email
       ? await this.prisma.withRetry(() =>
           this.prisma.adminUser.findFirst({
@@ -100,8 +195,32 @@ export class AuthService implements OnModuleInit {
       password,
     );
     if (!admin || !ok) {
+      const failure = this.loginBackoff.recordFailure(email);
+      if (failure.newlyLockedOut) {
+        await this.audit.record({
+          actorId: null,
+          actorName: null,
+          actorRole: null,
+          action: 'LOGIN_LOCKED_OUT',
+          targetType: 'auth',
+          targetId: admin?.id,
+          summary: admin
+            ? `Temporary login cooldown applied for ${admin.role} account`
+            : 'Temporary login cooldown applied after repeated failed attempts',
+          metadata: {
+            cooldownSeconds: failure.retryAfterSeconds,
+            accountKnown: Boolean(admin),
+          },
+        });
+        res.setHeader('Retry-After', String(failure.retryAfterSeconds));
+        throw new HttpException(
+          'Too many failed sign-in attempts. Please try again later.',
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
       throw new UnauthorizedException('Invalid email or password.');
     }
+    this.loginBackoff.reset(email);
     // Only reveal deactivation after password verification so emails cannot be enumerated.
     if (!admin.active) {
       throw new ForbiddenException('Your account has been deactivated.');
@@ -138,6 +257,7 @@ export class AuthService implements OnModuleInit {
       targetId: admin.id,
       summary: `${admin.role} "${label}" signed in`,
     });
+    this.maybePruneExpiredSessions(now);
     this.setSessionCookies(res, accessToken, refreshToken);
     this.log.log(`${admin.role} "${label}" signed in`);
     return {

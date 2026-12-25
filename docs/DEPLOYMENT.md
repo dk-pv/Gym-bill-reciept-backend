@@ -1,224 +1,194 @@
-# Deployment
+# Deployment & Operations Guide
 
-The system has three parts:
+BAR N BOX Gym Billing System consists of:
 
-| Part | What it is | Where |
-|---|---|---|
-| Web app | Next.js in `gym-billing-system/`. Static pages; all data is fetched from the API by the browser. | `next start` on the same machine or network as the API, or a static/Node host |
-| API | NestJS in `backend/`, a long-running Node process | The front-desk PC, a server on the gym's network, or a Node host in the same region as the database |
-| Database | PostgreSQL in a **dedicated Neon database**, schema `gym_billing` | Neon |
+| Component | Stack | Production Host |
+| --- | --- | --- |
+| **Web app** | Next.js 16.5 (App Router, React 19, TypeScript, Tailwind CSS 4) | Vercel (`https://gym-bill-reciept.vercel.app`) |
+| **Mobile app** | Capacitor Android WebView loading the hosted Vercel URL | Android APK (`com.barnbox.billing`) |
+| **API** | NestJS 12 (Node.js 22+, TypeScript, Prisma 7, `@prisma/adapter-pg`) | Render (`https://gym-bill-reciept-backend.onrender.com`) |
+| **Database** | Neon PostgreSQL 18.7, `UTF8`, dedicated schema `gym_billing` | Neon |
 
-Names like `app.example.com` below are placeholders.
+> [!NOTE]
+> Never commit `.env`, `.env.local`, database credentials, JWT secrets, or Google Sheets service-account JSON keys. This document lists environment variable **names** only.
 
-## 1. Access control: decide before production
+---
 
-**Phase 1 has no login.** Anyone who can reach the API can do all of the following:
+## 1. Status Overview: Verified vs. Manual Action Required
 
-- create receipts
-- void and reissue them
-- read every receipt, including members' names and phone numbers
-- change the catalogue and prices, and (through the API) the settings and the logo
-- see the Google Sheets sync status and retry it
+### Verified in Repository / Read-Only Checks
 
-The CORS and CSRF-header checks only stop *other websites in a browser*. They do not stop a script, `curl`, or anyone else on the network.
+- Email-only `ADMIN` and `STAFF` authentication with Argon2id password hashing, HttpOnly JWT access/refresh cookies, session revocation, per-account in-memory login backoff (`5` free failures / 15-min window, escalating `60s -> 300s -> 900s` cooldown cap), and 30-day expired/revoked `admin_sessions` pruning.
+- Strict CSRF header (`x-csrf-protection: 1`), RFC 6454 exact `CORS_ORIGINS` validation (no wildcard `*`), DNS-rebinding host allowlist (`ALLOWED_HOSTS`), and global `ValidationPipe` (`whitelist`, `forbidNonWhitelisted`).
+- Route-level PDF rate limiting (`20/min`) + concurrency cap (`3` simultaneous renders, `Retry-After: 5`).
+- Consolidated image upload validation (`StorageService.validateImage`) with EXIF/XMP/IPTC/GPS stripping via `sharp`, preserving orientation, transparency, and PDF compatibility (`200 KB` PNG/JPEG on `PUT /api/v1/settings/logo`; `500 KB` PNG/JPEG/WebP on `POST /api/v1/admin/assets`).
+- Startup validation enforcing `JWT_ACCESS_SECRET` >= 32 characters (and explicit `JWT_REFRESH_SECRET` >= 32 characters) outside `NODE_ENV=test`, plus strict integer parsing for `PORT`, `TRUST_PROXY`, `JWT_ACCESS_TTL_SECONDS`, and `JWT_REFRESH_TTL_SECONDS`.
+- Frontend security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, production `HSTS`) and `Content-Security-Policy-Report-Only`.
+- Optional Vercel same-origin `/api/v1/*` rewrite proxy implemented in `gym-billing-system/next.config.ts` (activated when `BACKEND_API_URL` is set).
+- `backend/scripts/seed-admin.mjs` updated for email-only auth (`ADMIN_EMAIL` required, normalized lowercase, strong password check).
+- Live Neon database read-only audit confirmed PostgreSQL 18.7, `UTF8`, 17 tables, 55 indexes, and **14/14 Prisma migrations applied** in schema `gym_billing`.
 
-> **Do not put the API (or the web app) on a public URL until the client has approved one of the access-control options below.** Without one, Phase 1 is not production-ready.
+### Requires Manual Configuration in External Dashboards
 
-The options, to be decided with the client. None of them is implemented in Phase 1.
+These cannot be inspected or changed from the repository alone:
 
-| Option | What it means | Code change |
-|---|---|---|
-| A. One front-desk PC | API and web app both run on the PC. The API listens on `127.0.0.1` by default, so it is reachable only from that PC, and answers only to `localhost` / `127.0.0.1` host names (`ALLOWED_HOSTS`). Start the web app with `next start -H 127.0.0.1`. `CORS_ORIGINS=http://localhost:3000`. Back up the database (§10). | None (this is the Phase 1 setup) |
-| B. Private network only | API on a machine in the gym's network, with a firewall rule that allows only the front-desk devices to reach its port. Not reachable from the internet. | None |
-| C. Network-level gate | Both apps behind a VPN or an access proxy that admits only approved staff devices or accounts. | None in the app; infrastructure work |
-| D. Application login | Admin login, protected APIs, sessions, and roles if needed. See [FUTURE-LOGIN.md](FUTURE-LOGIN.md). | Yes: a separate phase |
+- [ ] **Render dashboard:** Confirm `JWT_ACCESS_SECRET` is >= 32 characters (and optionally add a distinct `JWT_REFRESH_SECRET` >= 32 characters).
+- [ ] **Render dashboard:** Confirm `TRUST_PROXY` is a valid non-negative integer (`2` when routing through Vercel `/api/v1` proxy, `1` when called directly).
+- [ ] **Render dashboard:** Confirm `COOKIE_SAME_SITE=lax` and `COOKIE_PARTITIONED=false` once the Vercel same-origin proxy is active.
+- [ ] **Vercel dashboard:** Set `BACKEND_API_URL=https://gym-bill-reciept-backend.onrender.com` and `NEXT_PUBLIC_API_URL=/api/v1`, then trigger a production rebuild so cookies become strictly first-party.
+- [ ] **Neon Console:** Check your project's Point-in-Time Restore (PITR) history retention window (Free, Launch, and Scale plans differ).
+- [ ] **Neon Console / off-site storage:** Schedule automated encrypted logical `pg_dump` backups outside Neon and run one branch restore drill.
+- [ ] **External uptime monitor (e.g., UptimeRobot / Better Stack):** Add an HTTP check against `GET https://gym-bill-reciept-backend.onrender.com/api/v1/health` every 5 minutes (alerting on non-200 or timeout).
+- [ ] **Browser / device QA after deploy:** Review console for any `Content-Security-Policy-Report-Only` reports across desktop Chrome/Edge, Edge InPrivate, iPhone Safari, and Android Capacitor WebView before switching CSP to enforcing mode.
+- [ ] **Optional (`DEP-2`):** Plan migration of Render runtime `DATABASE_URL` to a least-privilege PostgreSQL role (keeping the schema owner only in `DATABASE_URL_UNPOOLED`).
 
-Option A is the smallest step for a single front desk. Options C and D are needed before anything is reachable from the internet.
+---
 
-## 2. Connect a dedicated Neon database
+## 2. Environment Variables
 
-The Neon database currently in `backend/.env` belongs to **another application** (CRM tables in `public`). The gym must get its own database. The migration has never been applied anywhere except throwaway test databases.
+### Backend (Render)
 
-Steps, to be run only once the client approves database deployment:
+| Variable | Recommended Production Value / Requirement |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `HOST` | `0.0.0.0` (Render binds `PORT` automatically) |
+| `PORT` | Assigned by Render (`4000` local fallback; integer `1..65535`) |
+| `DATABASE_URL` | **Pooled** Neon URL (`-pooler` host) with `?sslmode=verify-full&channel_binding=require` |
+| `DATABASE_URL_UNPOOLED` | **Direct** Neon URL (owner role) — used only for migrations and `pg_dump` |
+| `CORS_ORIGINS` | Exact frontend origin(s), e.g. `https://gym-bill-reciept.vercel.app` (no trailing slash, no `*`) |
+| `ALLOWED_HOSTS` | Allowed `Host` headers (Render adds `RENDER_EXTERNAL_HOSTNAME` automatically when unset) |
+| `TRUST_PROXY` | Integer `0..10`: `2` behind Vercel rewrite proxy + Render, `1` behind Render alone |
+| `JWT_ACCESS_SECRET` | Random secret, **minimum 32 characters** (startup fails otherwise outside `test`) |
+| `JWT_REFRESH_SECRET` | Optional distinct random secret, **minimum 32 characters** (falls back to HMAC derivation if unset; distinct secret recommended) |
+| `JWT_ACCESS_TTL_SECONDS` | Optional integer `60..86400` (default `900`) |
+| `JWT_REFRESH_TTL_SECONDS` | Optional integer `300..2592000` (default `604800`) |
+| `COOKIE_SAME_SITE` | `lax` with Vercel same-origin `/api/v1` proxy (legacy cross-site mode requires `none`) |
+| `COOKIE_SECURE` | `true` in production |
+| `COOKIE_PARTITIONED` | `false` with Vercel same-origin `/api/v1` proxy |
+| `SWAGGER_ENABLED` | Leave unset or `false` in production |
+| `GOOGLE_SHEETS_ID` / `GOOGLE_SHEETS_TAB` / `GOOGLE_SERVICE_ACCOUNT_KEY_FILE` | Optional Google Sheets sync (see [GOOGLE-SHEETS.md](GOOGLE-SHEETS.md)) |
+| `OBJECT_STORAGE_*` | Optional S3/R2 storage for media assets; omits cleanly to PostgreSQL `BYTEA` (never ephemeral local disk) |
 
-1. **Create the database.** In the Neon console, create a new project for gym billing, in the region closest to where the API will run. Neon creates a database and an owner role.
-2. **Copy both connection strings.** From the project's *Connect* dialog, copy the **pooled** string (its host contains `-pooler`) and the **direct** string. Keep them private.
-3. **Update `backend/.env`.**
-   - Set `DATABASE_URL` to the pooled string and `DATABASE_URL_UNPOOLED` to the direct string.
-   - Keep the old values somewhere safe first.
-   - In both strings, change `sslmode=require` to `sslmode=verify-full`. The driver (pg 8) already checks the certificate and host name for `require`, but warns that pg 9 will stop checking them; `verify-full` keeps the check and ends the warning.
-   - Never commit `.env`.
-4. **Check the target before migrating:**
+> [!WARNING]
+> Because `AppConfig` now enforces `JWT_ACCESS_SECRET.length >= 32` and strict integer parsing on `TRUST_PROXY`, `PORT`, `JWT_ACCESS_TTL_SECONDS`, and `JWT_REFRESH_TTL_SECONDS`, confirm the live Render values **before** deploying this release.
 
+### Frontend (Vercel)
+
+| Variable | Recommended Production Value |
+| --- | --- |
+| `BACKEND_API_URL` | `https://gym-bill-reciept-backend.onrender.com` (server-side rewrite target, no trailing slash) |
+| `NEXT_PUBLIC_API_URL` | `/api/v1` (inlined at build time — rebuild whenever changed) |
+
+Never place database URLs, JWT secrets, or service-account credentials in any `NEXT_PUBLIC_*` variable.
+
+---
+
+## 3. Build, Migration & Release Sequence
+
+Always deploy in this order so running code never expects missing columns or tables:
+
+1. **Confirm backup / PITR availability** in the Neon Console (§4).
+2. **Check migration status (read-only):**
    ```bash
    cd backend
    npm run db:migrate:status
    ```
-
-   This is read-only.
-   - The `Datasource` line must show the **new** project's host, with schema `gym_billing`.
-   - It should list both migrations, `20261214000000_init` and `20261215000000_sheets_sync_and_bnb_details`, as not yet applied.
-   - If it shows the CRM database's host, stop and fix `.env`.
-5. **Apply the migration:**
-
+   Verify the datasource host matches the dedicated `gym_billing` database.
+3. **Apply pending additive migrations** (uses `DATABASE_URL_UNPOOLED` and runs `check-dedicated-db.mjs` first):
    ```bash
    npm run db:migrate:deploy
    ```
+   Never run `prisma migrate dev`, `prisma migrate reset`, or `prisma db push` against Neon.
+4. **Build and deploy the backend** on Render:
+   - Build command: `npm ci && npm run build` (`prisma generate && nest build`)
+   - Start command: `npm run start:prod` (`node dist/main.js`)
+5. **Verify backend health:**
+   ```bash
+   curl -i https://gym-bill-reciept-backend.onrender.com/api/v1/health
+   ```
+   Expect HTTP `200` with `{"status":"ok","database":"up","schema":"ready"}`.
+   - `503` with `"database":"down"` means Neon is unreachable or credentials failed.
+   - `503` with `"schema":"not set up"` lists pending migrations that must be applied.
+6. **Build and deploy the frontend** on Vercel:
+   - Build command: `npm ci && npm run build`
+   - Ensure `BACKEND_API_URL` and `NEXT_PUBLIC_API_URL=/api/v1` are set before building.
+7. **Smoke test:**
+   - Open `https://gym-bill-reciept.vercel.app` and verify login, session refresh, logout, receipt preview/creation, PDF download (thermal & A4), logo transparency/orientation, Member create/edit duplicate WhatsApp check, and Admin Audit Log filtering.
+   - Test on desktop browser, Edge InPrivate, iPhone Safari, and Android Capacitor WebView.
+   - Inspect DevTools console for any `Content-Security-Policy-Report-Only` violation reports.
 
-   It first runs `npm run db:check` (`scripts/check-dedicated-db.mjs`), which refuses to continue if the database has tables outside `gym_billing` (for example the CRM's) or is not UTF8 (Tamil and Malayalam names need UTF8). Then it applies both migrations:
-   - `20261214000000_init`: the schema `gym_billing` and its tables, plus `_prisma_migrations`.
-   - `20261215000000_sheets_sync_and_bnb_details`: the `sheet_sync` table (Google Sheets queue), two consistency checks, and the BAR N BOX business details (name, address, phone, `BNB` prefix, footer, GST off) as the settings row, if none exists yet.
+### Emergency Admin Bootstrap
 
-   Both are additive: nothing is dropped or reset.
-6. **Create the restricted app role** (§7). Then point `DATABASE_URL` at that role, keeping the pooled host. Leave the owner role only in `DATABASE_URL_UNPOOLED`.
-7. **Start the API and check it:**
-   - Check `GET /api/v1/health`.
-   - Enter the items and prices through the API (README, *Items, voids and older receipts*).
-   - Issue one test receipt, check it in the Google Sheet (docs/GOOGLE-SHEETS.md), then void it.
-
-Nothing in these steps touches the CRM database.
-
-## 3. Environment
-
-### API
-
-| Variable | Value |
-|---|---|
-| `NODE_ENV` | `production` |
-| `DATABASE_URL` | Pooled URL of the dedicated database, using the app role from §7 |
-| `DATABASE_URL_UNPOOLED` | Direct URL for the owner role. Needed only where migrations run. |
-| `CORS_ORIGINS` | The web app's exact origin, e.g. `http://localhost:3000` or `https://app.example.com`, with no trailing slash |
-| `PORT` | `4000`, or whatever the host assigns |
-| `HOST` | Default `127.0.0.1` (option A). Change only for option B or C, never to expose the API publicly. |
-| `ALLOWED_HOSTS` | Host names the API answers to. Default `localhost,127.0.0.1`; other `Host` headers get 421 (blocks DNS-rebinding pages). |
-| `TRUST_PROXY` | Number of proxies in front of the API (usually `1` behind one). Without it, every client shares one IP for rate limiting. |
-| `SWAGGER_ENABLED` | Leave unset: API docs are off unless it is `true` |
-| `GOOGLE_SHEETS_ID`, `GOOGLE_SHEETS_TAB`, `GOOGLE_SERVICE_ACCOUNT_KEY_FILE` | Google Sheets history; see [GOOGLE-SHEETS.md](GOOGLE-SHEETS.md). The key file stays outside the repository. |
-
-Keep these in `.env` (gitignored) or the host's secret settings. Never put them in the repository or in the web app.
-
-### Web app
-
-| Variable | Value |
-|---|---|
-| `NEXT_PUBLIC_API_URL` | The API's URL, e.g. `http://localhost:4000/api/v1` |
-
-This value is **inlined at build time**: set it before `next build`, and rebuild whenever it changes. It is public, so it must never contain a credential.
-
-## 4. Build and start
+If bootstrapping a fresh database (never run with `--force` on live production unless intentionally resetting credentials):
 
 ```bash
-# API
-npm ci
-npm run build                 # prisma generate + nest build
-npm run db:migrate:deploy     # release step (§6), once per release
-npm run start:prod            # node dist/main.js
-
-# Web app
-npm ci
+cd backend
 npm run build
-npm run start -- -H 127.0.0.1  # port 3000, this PC only
+# Set ADMIN_EMAIL, ADMIN_FULL_NAME (optional), and ADMIN_PASSWORD in shell or .env
+npm run admin:seed
 ```
 
-On a single PC, both can be kept running with a Windows service wrapper or a process manager such as pm2.
+`seed-admin.mjs` requires a valid `ADMIN_EMAIL` (`ADMIN_USERNAME` is retired), normalizes it to lowercase, enforces uppercase + lowercase + digit (8+ chars), skips existing admins without `--force`, and never prints passwords or hashes.
 
-## 5. HTTPS and CORS
+The optional startup bootstrap in `AuthService.onModuleInit()` also uses `ADMIN_EMAIL` + `ADMIN_PASSWORD` (never `ADMIN_USERNAME`), runs only when the `admins` table is empty, enforces the same strong password and email checks, and logs only safe error categories without passwords, hashes, or raw email addresses.
 
-- Use HTTPS whenever traffic leaves the PC (options B and C). Plain `http://localhost` is fine for option A.
-- Phase 1 uses no cookies or tokens, so the web app and the API may be on different hosts. `CORS_ORIGINS` must list the web app's exact origin.
-- The API rejects any request that changes data unless it carries `x-csrf-protection: 1` and an allowed `Origin`. The web app's API client sends both.
+---
 
-## 6. Database migrations
+## 4. Neon Backup, PITR & Restore Drill
 
-- Run `npm run db:migrate:deploy` with `DATABASE_URL_UNPOOLED` (the direct endpoint, owner role). Run it once per release, before the new API version starts.
-- `migrate deploy` applies only the committed files in `prisma/migrations` and never resets anything. Check the target first with `npm run db:migrate:status`.
-- **Never** run `prisma migrate dev`, `prisma migrate reset` or `prisma db push` against Neon.
+### Point-in-Time Restore (PITR)
 
-## 7. Least-privilege database role
+1. Open the **Neon Console** -> your gym billing project -> **Settings** / **Branches**.
+2. Record the active plan's history retention window (e.g., 24 hours, 7 days, or 30 days).
+3. To inspect or recover a past state without overwriting live data, create a **new branch** from the desired timestamp and test against it first.
 
-The running API never deletes rows or changes the schema. Run this as the owner role after the first migration:
+### Scheduled Off-Site Logical Backups
 
-```sql
-CREATE ROLE gym_billing_app LOGIN;
--- Set its password from psql so it never lands in SQL history:
---   \password gym_billing_app
+Schedule a nightly or weekly encrypted backup outside Neon using the direct (`DATABASE_URL_UNPOOLED`) URL:
 
-GRANT CONNECT ON DATABASE "<database name>" TO gym_billing_app;
-GRANT USAGE ON SCHEMA gym_billing TO gym_billing_app;
-
-GRANT SELECT, INSERT, UPDATE ON
-  gym_billing.gym_settings,
-  gym_billing.catalogue_items,
-  gym_billing.receipt_counters,
-  gym_billing.receipts
-TO gym_billing_app;
-
--- Append-only tables.
-GRANT SELECT, INSERT ON gym_billing.receipt_items, gym_billing.logos TO gym_billing_app;
+```bash
+pg_dump "$DATABASE_URL_UNPOOLED" \
+  --schema=gym_billing \
+  --format=custom \
+  --file="gym_billing-$(date +%F).dump"
+# Encrypt before uploading to off-site object storage (e.g., age, gpg, or KMS-encrypted S3/R2 bucket).
 ```
 
-Notes:
+### Restore Drill Procedure (Never Overwrite Live Data)
 
-- Create the role with SQL, as above. Roles created in the Neon console become members of `neon_superuser`. Check in the console that `gym_billing_app` is not a member.
-- A future migration that adds a table must also grant on it.
-- The immutability trigger also stops the owner from deleting receipts or logos by mistake. It is a guard against mistakes, not a security boundary: the owner can drop it.
+1. Create a fresh empty Neon branch or temporary PostgreSQL database.
+2. Restore the dump:
+   ```bash
+   pg_restore --dbname "<disposable-database-url>" --no-owner --clean --if-exists gym_billing-YYYY-MM-DD.dump
+   ```
+   *(Drop `--clean --if-exists` if restoring into a completely empty schema.)*
+3. Verify table counts (`admins`, `members`, `membership_history`, `receipts`, `receipt_items`, `_prisma_migrations`).
+4. Point a local/staging backend instance at the restored database, start it, and verify `GET /api/v1/health` returns `200`, login succeeds, and a historical receipt PDF renders properly.
+5. Delete the disposable restore branch once verified.
 
-## 8. Connection pooling
+---
 
-- The API uses the **pooled** endpoint through `@prisma/adapter-pg`, with at most 10 connections per instance (the `pg` default).
-- Receipt transactions hold one server connection for their whole duration, which PgBouncer's transaction mode supports.
-- Migrations use the **direct** endpoint.
-- Neon computes can scale to zero. The first request after an idle period waits for a cold start; the connect timeout is 10 s.
-- **Not yet tested against Neon.** All automated tests ran on a local PostgreSQL 17. Run the step 7 check in §2 after connecting.
+## 5. Uptime Monitoring & Alerting
 
-## 9. Health checks and logging
+Configure an external monitoring service (e.g., **UptimeRobot**, **Better Stack**, or **Checkly**):
 
-- `GET /api/v1/health` is not rate-limited. It returns:
-  - `200 {"status":"ok","database":"up","schema":"ready"}` when the database is reachable and has every migration applied;
-  - `503` with `"database":"down"` when the database cannot be reached;
-  - `503` with `"schema":"not set up"` and the `pending` migration names when it is reachable but not migrated (for example the wrong database).
-- At start, the API logs an error if the database is not set up, and a warning if it also holds other apps' tables. While the database is unreachable or not set up, requests that need it answer `503` with a plain message ("Cannot connect to the receipt database…" or "The receipt database is not set up…"), and the log names the missing table.
-- Logs go to stdout and stderr. They record:
-  - startup
-  - each receipt issued, reissued or voided, with receipt number or ID and the client IP
-  - unexpected errors: the route, the error type and code, and the app code where it failed. The message is left out, because database errors quote the data. Responses only say "Internal server error".
+- **Target URL:** `https://gym-bill-reciept-backend.onrender.com/api/v1/health`
+- **Method:** `GET`
+- **Interval:** Every `5 minutes`
+- **Timeout:** `15 seconds` (accounts for occasional Neon cold wake-up)
+- **Expected status:** HTTP `200`
+- **Keyword check (optional):** `"schema":"ready"`
+- **Alert channel:** Email / SMS / Slack on 2 consecutive failures (`503` or timeout)
 
-  Member details, void reasons and secrets are not logged.
-- A Node `DeprecationWarning` about `client.query()` comes from inside `@prisma/adapter-pg` (upstream) and is harmless.
+Also consider a lightweight frontend check on `https://gym-bill-reciept.vercel.app/login` (expects HTTP `200`).
 
-## 10. Backup and restore
+> [!NOTE]
+> `GET /api/v1/health` is intentionally exempt from rate limiting and exposes no secrets, member data, or stack traces. Logs go to stdout/stderr with PII redacted by `QuietErrorsFilter`.
 
-- **Neon point-in-time restore:** check your plan's history retention in the Neon console. To look at a past state, create a branch from that point in time.
-- **Logical backups**, for example nightly, stored encrypted outside Neon:
+---
 
-  ```bash
-  pg_dump "$DATABASE_URL_UNPOOLED" --schema=gym_billing --format=custom --file=gym_billing-$(date +%F).dump
-  ```
+## 6. Scaling & Security Notes
 
-- **Restore** into a new, empty database or Neon branch, never on top of live data:
-
-  ```bash
-  pg_restore --dbname "<new database URL>" --no-owner gym_billing-YYYY-MM-DD.dump
-  ```
-
-  Then re-run the grants in §7, point `DATABASE_URL` at the restored database, and check `/api/v1/health`.
-- Test a restore once before relying on it.
-
-## 11. Go-live checklist
-
-- [ ] Access-control option chosen and approved (§1). Until then, no public URL.
-- [ ] Dedicated Neon database created; `.env` updated; `db:migrate:status` checked; migration applied (§2).
-- [ ] `gym_billing_app` role created and used in `DATABASE_URL` (§7).
-- [ ] API environment set (§3); the web app built with the right `NEXT_PUBLIC_API_URL`.
-- [ ] Items and prices entered, and every `TEST - ` item retired (`active: false`): until then the API refuses to save any receipt. Logo uploaded through the API if the client wants one.
-- [ ] Mixcase licensed and installed, or the Noto Sans substitute accepted in writing ([FONTS.md](FONTS.md)).
-- [ ] Google Sheet shared with the service account; header chip shows "Sheets: up to date" after a test receipt ([GOOGLE-SHEETS.md](GOOGLE-SHEETS.md)).
-- [ ] Smoke check:
-  - issue a test receipt (live preview, then Save and confirm)
-  - open the 80 mm PDF
-  - print on the real 80 mm printer; if the left edge is cut, set the printout offset (`gym-billing-system/README.md`, *Printing*)
-  - share it on WhatsApp from the front-desk PC and from a phone
-  - void the test receipt and check its row in the sheet says VOID
-- [ ] Backups scheduled; one restore tested.
-- [ ] GST left **off** until everything in [GST.md](GST.md) is confirmed.
-- [ ] Only one API instance running (rate-limit counters are in memory).
+- **Single-instance limit:** Rate limits (`ThrottlerModule`), login backoff (`LoginBackoffTracker`), PDF concurrency limiting (`MAX_CONCURRENT_PDF_RENDERS = 3`), and bulk membership sync caching (`60s` per IST day) live in Node process memory. Move throttler and login backoff to Redis/DB before running more than one backend instance.
+- **Least-privilege DB role (`DEP-2`, future hardening):** If Render currently connects using the Neon schema owner role in `DATABASE_URL`, plan a separate maintenance window to create a restricted `gym_billing_app` role granting only the required `SELECT`/`INSERT`/`UPDATE`/`DELETE` privileges on `gym_billing` tables (remembering `admin_sessions` pruning and receipt hard-delete require `DELETE` on `admin_sessions`, `sheet_sync`, `receipt_items`, and `receipts`).
+- **CSP rollout:** Once production logs and device QA confirm zero unexpected reports from `Content-Security-Policy-Report-Only`, promote the header in `gym-billing-system/next.config.ts` to `Content-Security-Policy` in a dedicated change.

@@ -1,5 +1,6 @@
 import { isValidGstin } from '../settings/settings.controller.js';
 import { MONEY_PATTERN, RATE_PATTERN, stableHash } from './money.js';
+import { STRONG_PASSWORD_PATTERN } from './password.js';
 import {
   isValidInternationalPhone,
   normalizeInternationalPhone,
@@ -90,5 +91,24 @@ describe('international phone validation and normalization', () => {
     expect(phoneLookupVariants('+971 501234567')).toEqual(
       expect.arrayContaining(['+971 501234567', '+971501234567']),
     );
+  });
+});
+
+describe('shared STRONG_PASSWORD_PATTERN', () => {
+  it('requires 8+ characters with uppercase, lowercase, and a number', () => {
+    for (const ok of ['Abcdef12', 'StrongPass99!', 'aZ0xxxxx']) {
+      expect(STRONG_PASSWORD_PATTERN.test(ok)).toBe(true);
+    }
+    for (const bad of [
+      '',
+      'Ab12345',
+      '12345678',
+      'alllowercase1',
+      'ALLUPPERCASE1',
+      'NoNumbersHere!',
+      'A'.repeat(201) + 'a1',
+    ]) {
+      expect(STRONG_PASSWORD_PATTERN.test(bad)).toBe(false);
+    }
   });
 });

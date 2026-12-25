@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   BadRequestException,
   Body,
@@ -7,16 +6,16 @@ import {
   Delete,
   Get,
   Header,
+  Logger,
   Module,
   NotFoundException,
   Param,
   ParseUUIDPipe,
-  PayloadTooLargeException,
   Post,
   Put,
   Query,
+  Req,
   StreamableFile,
-  UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import { ApiBody, ApiConsumes, ApiProduces, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
@@ -40,7 +39,12 @@ import {
   DISPLAY_PHONE_PATTERN,
   PHONE_PATTERN,
 } from '../common/phone.js';
-import { Roles } from '../auth/auth.guard.js';
+import { AuditService } from '../audit/audit.module.js';
+import {
+  type AuthenticatedAdmin,
+  type AuthenticatedRequest,
+  Roles,
+} from '../auth/auth.guard.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import { AssetKind, MemberIdYearMode } from '../generated/prisma/enums.js';
 import { formatMemberId, memberIdScopeKey } from '../members/member-id.js';
@@ -166,6 +170,7 @@ export class SettingsController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    private readonly audit: AuditService,
   ) {}
 
   private async getWithAssets() {
@@ -227,7 +232,7 @@ export class SettingsController {
   /** Creates or replaces the business details. Affects only receipts issued afterwards. */
   @Put()
   @Roles('ADMIN')
-  async put(@Body() dto: GymSettingsDto) {
+  async put(@Body() dto: GymSettingsDto, @Req() req?: AuthenticatedRequest) {
     if (dto.gstEnabled && (!dto.gstin || !dto.gstLegalName)) {
       throw new BadRequestException(
         'GST mode needs the verified GSTIN and legal name',
@@ -284,23 +289,72 @@ export class SettingsController {
         ? { memberIdYearMode: dto.memberIdYearMode }
         : {}),
     };
-    await this.prisma.gymSettings.upsert({
-      where: { id: 1 },
-      create: { id: 1, ...data },
-      update: data,
-    });
+    const actor: AuthenticatedAdmin | undefined = req?.admin;
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.gymSettings.upsert({
+          where: { id: 1 },
+          create: { id: 1, ...data },
+          update: data,
+        });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'SETTINGS_UPDATED',
+              targetType: 'settings',
+              targetId: '1',
+              summary: 'Updated gym business settings',
+              metadata: {
+                receiptPrefix: data.receiptPrefix,
+                gstEnabled: data.gstEnabled,
+                pricesIncludeGst: data.pricesIncludeGst,
+                showLogo: data.showLogo,
+                ...(dto.paperWidthMm !== undefined
+                  ? { paperWidthMm: dto.paperWidthMm }
+                  : {}),
+              },
+            },
+            tx,
+          );
+        }
+      },
+      { maxWait: 10_000, timeout: 15_000 },
+    );
     return this.getWithAssets();
   }
 
   /** Updates default receipt thermal paper width (80 / 100 / 120 mm) for future receipts. */
   @Put('paper')
   @Roles('ADMIN')
-  async putPaper(@Body() dto: PaperSettingsDto) {
+  async putPaper(
+    @Body() dto: PaperSettingsDto,
+    @Req() req?: AuthenticatedRequest,
+  ) {
     try {
-      await this.prisma.gymSettings.update({
-        where: { id: 1 },
-        data: { paperWidthMm: dto.paperWidthMm },
-      });
+      const actor = req?.admin;
+      await this.prisma.$transaction(
+        async (tx) => {
+          await tx.gymSettings.update({
+            where: { id: 1 },
+            data: { paperWidthMm: dto.paperWidthMm },
+          });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'PAPER_SETTINGS_UPDATED',
+                targetType: 'settings',
+                targetId: '1',
+                summary: `Updated receipt paper width to ${dto.paperWidthMm} mm`,
+                metadata: { paperWidthMm: dto.paperWidthMm },
+              },
+              tx,
+            );
+          }
+        },
+        { maxWait: 10_000, timeout: 15_000 },
+      );
       return this.getWithAssets();
     } catch (e) {
       if (isPrismaError(e, 'P2025')) {
@@ -313,18 +367,47 @@ export class SettingsController {
   /** Updates Member ID generation format for future members (existing Member IDs stay untouched). */
   @Put('member-id')
   @Roles('ADMIN')
-  async putMemberIdConfig(@Body() dto: MemberIdConfigDto) {
+  async putMemberIdConfig(
+    @Body() dto: MemberIdConfigDto,
+    @Req() req?: AuthenticatedRequest,
+  ) {
     try {
-      await this.prisma.gymSettings.update({
-        where: { id: 1 },
-        data: {
-          memberIdPrefix: dto.memberIdPrefix.trim().toUpperCase(),
-          memberIdSeparator: dto.memberIdSeparator,
-          memberIdDigits: dto.memberIdDigits,
-          memberIdStartNumber: dto.memberIdStartNumber,
-          memberIdYearMode: dto.memberIdYearMode,
+      const actor = req?.admin;
+      const prefix = dto.memberIdPrefix.trim().toUpperCase();
+      await this.prisma.$transaction(
+        async (tx) => {
+          await tx.gymSettings.update({
+            where: { id: 1 },
+            data: {
+              memberIdPrefix: prefix,
+              memberIdSeparator: dto.memberIdSeparator,
+              memberIdDigits: dto.memberIdDigits,
+              memberIdStartNumber: dto.memberIdStartNumber,
+              memberIdYearMode: dto.memberIdYearMode,
+            },
+          });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'MEMBER_ID_SETTINGS_UPDATED',
+                targetType: 'settings',
+                targetId: '1',
+                summary: `Updated Member ID format (${prefix})`,
+                metadata: {
+                  memberIdPrefix: prefix,
+                  memberIdSeparator: dto.memberIdSeparator,
+                  memberIdDigits: dto.memberIdDigits,
+                  memberIdStartNumber: dto.memberIdStartNumber,
+                  memberIdYearMode: dto.memberIdYearMode,
+                },
+              },
+              tx,
+            );
+          }
         },
-      });
+        { maxWait: 10_000, timeout: 15_000 },
+      );
       return this.getWithAssets();
     } catch (e) {
       if (isPrismaError(e, 'P2025')) {
@@ -371,18 +454,15 @@ export class SettingsController {
   @Throttle({ default: { limit: 10, ttl: 3_600_000 } })
   @ApiConsumes('image/png', 'image/jpeg')
   @ApiBody({ schema: { type: 'string', format: 'binary' } })
-  async putLogo(@Body() body: Buffer) {
-    if (Buffer.isBuffer(body) && body.length > 204_800) {
-      throw new PayloadTooLargeException('Logo must be 200 KB or smaller');
-    }
-    const contentType = Buffer.isBuffer(body) ? imageType(body) : undefined;
-    if (!contentType) {
-      throw new UnsupportedMediaTypeException(
-        'Send the logo as a PNG or JPEG of at most 2000 x 2000 pixels and 200 KB',
-      );
-    }
+  async putLogo(@Body() body: Buffer, @Req() req?: AuthenticatedRequest) {
+    const validated = await this.storage.validateImage(body, {
+      maxBytes: 204_800,
+      allowedTypes: ['image/png', 'image/jpeg'],
+      oversizedAsPayloadTooLarge: true,
+      stripMetadata: true,
+    });
     try {
-      assertDrawableImage(body);
+      assertDrawableImage(validated.buffer);
     } catch {
       throw new BadRequestException('The logo image could not be read');
     }
@@ -393,28 +473,74 @@ export class SettingsController {
     if (!settings) {
       throw new ConflictException('Save the gym details before adding a logo');
     }
-    const sha256 = createHash('sha256').update(body).digest('hex');
-    // Logos are immutable and shared by hash, so an identical upload is a no-op insert.
-    await this.prisma.logo.createMany({
-      data: [{ sha256, contentType, data: new Uint8Array(body) }],
-      skipDuplicates: true,
-    });
-    await this.prisma.gymSettings.update({
-      where: { id: 1 },
-      data: { logoSha256: sha256, logoAssetId: null },
-    });
+    const actor = req?.admin;
+    await this.prisma.$transaction(
+      async (tx) => {
+        // Logos are immutable and shared by hash, so an identical upload is a no-op insert.
+        await tx.logo.createMany({
+          data: [
+            {
+              sha256: validated.sha256,
+              contentType: validated.contentType,
+              data: new Uint8Array(validated.buffer),
+            },
+          ],
+          skipDuplicates: true,
+        });
+        await tx.gymSettings.update({
+          where: { id: 1 },
+          data: { logoSha256: validated.sha256, logoAssetId: null },
+        });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'LOGO_UPDATED',
+              targetType: 'settings',
+              targetId: '1',
+              summary: 'Updated receipt logo',
+              metadata: {
+                contentType: validated.contentType,
+                sizeBytes: validated.sizeBytes,
+                sha256: validated.sha256,
+              },
+            },
+            tx,
+          );
+        }
+      },
+      { maxWait: 10_000, timeout: 15_000 },
+    );
     return this.getWithAssets();
   }
 
   /** Stops printing a logo on new receipts. Receipts already issued keep theirs. */
   @Delete('logo')
   @Roles('ADMIN')
-  async deleteLogo() {
+  async deleteLogo(@Req() req?: AuthenticatedRequest) {
     try {
-      await this.prisma.gymSettings.update({
-        where: { id: 1 },
-        data: { logoSha256: null, logoAssetId: null },
-      });
+      const actor = req?.admin;
+      await this.prisma.$transaction(
+        async (tx) => {
+          await tx.gymSettings.update({
+            where: { id: 1 },
+            data: { logoSha256: null, logoAssetId: null },
+          });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'LOGO_REMOVED',
+                targetType: 'settings',
+                targetId: '1',
+                summary: 'Removed receipt logo from new receipts',
+              },
+              tx,
+            );
+          }
+        },
+        { maxWait: 10_000, timeout: 15_000 },
+      );
       return this.getWithAssets();
     } catch (e) {
       if (isPrismaError(e, 'P2025'))
@@ -426,52 +552,16 @@ export class SettingsController {
   }
 }
 
-const PNG_SIGNATURE = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
-
-/** Largest logo side in pixels: pdfkit decodes PNGs and browsers decode both in memory. */
-const MAX_SIDE = 2000;
-
-/** Width and height from a JPEG's start-of-frame segment. */
-function jpegSize(data: Buffer): [number, number] | undefined {
-  let i = 2;
-  while (i + 9 < data.length && data[i] === 0xff) {
-    const marker = data[i + 1];
-    if (marker === 0xff) {
-      i++; // fill byte
-      continue;
-    }
-    // SOF0-SOF15, except DHT (C4), JPG (C8) and DAC (CC), which share the range.
-    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
-      return [data.readUInt16BE(i + 7), data.readUInt16BE(i + 5)];
-    }
-    i += 2 + data.readUInt16BE(i + 2);
-  }
-}
-
-/** The image type from the file's own bytes; the Content-Type header is not trusted. */
-function imageType(data: Buffer): 'image/png' | 'image/jpeg' | undefined {
-  if (data.length > 24 && data.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    // IHDR width and height, so a tiny file cannot expand into a huge bitmap.
-    const [width, height] = [data.readUInt32BE(16), data.readUInt32BE(20)];
-    return width <= MAX_SIDE && height <= MAX_SIDE ? 'image/png' : undefined;
-  }
-  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
-    const size = jpegSize(data);
-    return size && size[0] <= MAX_SIDE && size[1] <= MAX_SIDE
-      ? 'image/jpeg'
-      : undefined;
-  }
-}
-
 @ApiTags('settings')
 @Controller('admin/assets')
 @Roles('ADMIN')
 export class AdminAssetsController {
+  private readonly log = new Logger('Assets');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    private readonly audit: AuditService,
   ) {}
 
   /** Upload PNG, JPG, JPEG, or WebP for LOGO, HEADER_IMAGE, or RECEIPT_ASSET. */
@@ -479,8 +569,14 @@ export class AdminAssetsController {
   @Throttle({ default: { limit: 20, ttl: 3_600_000 } })
   @ApiConsumes('image/png', 'image/jpeg', 'image/webp')
   @ApiBody({ schema: { type: 'string', format: 'binary' } })
-  async upload(@Query() query: AssetKindQuery, @Body() body: Buffer) {
-    const validated = await this.storage.validateImage(body);
+  async upload(
+    @Query() query: AssetKindQuery,
+    @Body() body: Buffer,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    const validated = await this.storage.validateImage(body, {
+      stripMetadata: true,
+    });
     const settings = await this.prisma.gymSettings.findUnique({
       where: { id: 1 },
       select: { id: true },
@@ -492,35 +588,77 @@ export class AdminAssetsController {
       query.kind,
       validated.sha256,
       validated.contentType,
-      body,
+      validated.buffer,
     );
-    const asset = await this.prisma.mediaAsset.create({
-      data: {
-        sha256: validated.sha256,
-        kind: query.kind,
-        contentType: validated.contentType,
-        sizeBytes: validated.sizeBytes,
-        storageProvider: stored.storageProvider,
-        storageKey: stored.storageKey,
-        publicUrl: stored.publicUrl,
-        data: stored.data,
-      },
-      select: {
-        id: true,
-        kind: true,
-        contentType: true,
-        sizeBytes: true,
-        storageProvider: true,
-        publicUrl: true,
-      },
-    });
-    const patch =
-      query.kind === AssetKind.LOGO
-        ? { logoAssetId: asset.id, logoSha256: null }
-        : query.kind === AssetKind.HEADER_IMAGE
-          ? { headerImageAssetId: asset.id }
-          : { receiptAssetId: asset.id };
-    await this.prisma.gymSettings.update({ where: { id: 1 }, data: patch });
+    const actor = req?.admin;
+    let asset: {
+      id: string;
+      kind: AssetKind;
+      contentType: string;
+      sizeBytes: number;
+      storageProvider: string;
+      publicUrl: string | null;
+    };
+    try {
+      asset = await this.prisma.$transaction(
+        async (tx) => {
+          const created = await tx.mediaAsset.create({
+            data: {
+              sha256: validated.sha256,
+              kind: query.kind,
+              contentType: validated.contentType,
+              sizeBytes: validated.sizeBytes,
+              storageProvider: stored.storageProvider,
+              storageKey: stored.storageKey,
+              publicUrl: stored.publicUrl,
+              data: stored.data,
+            },
+            select: {
+              id: true,
+              kind: true,
+              contentType: true,
+              sizeBytes: true,
+              storageProvider: true,
+              publicUrl: true,
+            },
+          });
+          const patch =
+            query.kind === AssetKind.LOGO
+              ? { logoAssetId: created.id, logoSha256: null }
+              : query.kind === AssetKind.HEADER_IMAGE
+                ? { headerImageAssetId: created.id }
+                : { receiptAssetId: created.id };
+          await tx.gymSettings.update({ where: { id: 1 }, data: patch });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'ASSET_UPLOADED',
+                targetType: 'media_asset',
+                targetId: created.id,
+                summary: `Uploaded ${query.kind.replaceAll('_', ' ').toLowerCase()} asset`,
+                metadata: {
+                  kind: query.kind,
+                  contentType: created.contentType,
+                  sizeBytes: created.sizeBytes,
+                  storageProvider: created.storageProvider,
+                },
+              },
+              tx,
+            );
+          }
+          return created;
+        },
+        { maxWait: 10_000, timeout: 15_000 },
+      );
+    } catch (e) {
+      if (stored.storageProvider === 's3') {
+        await this.storage.deleteObject(stored.storageKey).catch(() => {
+          this.log.warn('Failed to clean up orphaned object after DB error');
+        });
+      }
+      throw e;
+    }
     return {
       ...asset,
       url: asset.publicUrl || `/assets/${asset.id}`,
@@ -529,7 +667,10 @@ export class AdminAssetsController {
 
   /** Unlinks an asset slot from new receipts while keeping historical asset records intact. */
   @Delete(':kind')
-  async remove(@Param('kind') kindRaw: string) {
+  async remove(
+    @Param('kind') kindRaw: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
     if (!Object.values(AssetKind).includes(kindRaw as AssetKind)) {
       throw new BadRequestException(
         'kind must be LOGO, HEADER_IMAGE, or RECEIPT_ASSET',
@@ -543,7 +684,26 @@ export class AdminAssetsController {
           ? { headerImageAssetId: null }
           : { receiptAssetId: null };
     try {
-      await this.prisma.gymSettings.update({ where: { id: 1 }, data: patch });
+      const actor = req?.admin;
+      await this.prisma.$transaction(
+        async (tx) => {
+          await tx.gymSettings.update({ where: { id: 1 }, data: patch });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'ASSET_REMOVED',
+                targetType: 'settings',
+                targetId: '1',
+                summary: `Removed ${kind.replaceAll('_', ' ').toLowerCase()} asset from new receipts`,
+                metadata: { kind },
+              },
+              tx,
+            );
+          }
+        },
+        { maxWait: 10_000, timeout: 15_000 },
+      );
       return { ok: true };
     } catch (e) {
       if (isPrismaError(e, 'P2025')) {

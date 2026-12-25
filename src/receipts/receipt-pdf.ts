@@ -590,47 +590,74 @@ export function renderReceiptPdf(
       ? `${issuer.businessName} draft receipt`
       : `${issuer.businessName} receipt ${r.receiptNumber}`;
   const doc = newDocument(title);
-  const pages = layoutReceipt(r, format, logoOrImages, doc);
 
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
-    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
-    doc.on('end', () => resolve(Buffer.concat(chunks)));
-    doc.on('error', reject);
+    let settled = false;
+    const cleanup = () => {
+      doc.removeAllListeners('data');
+      doc.removeAllListeners('end');
+      doc.removeAllListeners('error');
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(err instanceof Error ? err : new Error('PDF rendering failed'));
+    };
 
-    for (const page of pages) {
-      doc.addPage({ size: [page.width, page.height], margin: 0 });
-      const { x, y, w, h } = page.paper;
-      doc.rect(x, y, w, h).fill(PAPER);
-      doc.fillColor(INK).strokeColor(INK);
-      for (const p of page.prims) {
-        if (p.t === 'rule') {
-          doc.lineWidth(0.6).moveTo(p.x1, p.y).lineTo(p.x2, p.y);
-          if (p.dashed) doc.dash(2, { space: 2 }).stroke().undash();
-          else doc.stroke();
-        } else if (p.t === 'image') {
-          doc.image(p.data, p.x, p.y, { width: p.w, height: p.h });
-        } else {
-          const runs = fontRuns(p.text);
-          // Tamil and Malayalam glyphs are reordered and merged by shaping, so viewers cannot
-          // rebuild the text from them: give such lines their text as typed, for copy and search.
-          const actual = runs.some((run) => SHAPED_SCRIPTS.has(run.font.key));
-          if (actual) doc.markContent('Span', { actual: p.text });
-          if (p.bold) doc.lineWidth(p.size * BOLD_STROKE);
-          let cx = p.x;
-          for (const run of runs) {
-            doc.font(run.font.key).fontSize(p.size);
-            doc.text(run.text, cx, p.y, {
-              lineBreak: false,
-              baseline: 'alphabetic',
-              ...(p.bold && { fill: true, stroke: true }),
-            });
-            cx += doc.widthOfString(run.text);
+    doc.on('data', (chunk: Buffer) => {
+      if (!settled) chunks.push(chunk);
+    });
+    doc.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const result = Buffer.concat(chunks);
+      chunks.length = 0;
+      cleanup();
+      resolve(result);
+    });
+    doc.on('error', fail);
+
+    try {
+      const pages = layoutReceipt(r, format, logoOrImages, doc);
+      for (const page of pages) {
+        doc.addPage({ size: [page.width, page.height], margin: 0 });
+        const { x, y, w, h } = page.paper;
+        doc.rect(x, y, w, h).fill(PAPER);
+        doc.fillColor(INK).strokeColor(INK);
+        for (const p of page.prims) {
+          if (p.t === 'rule') {
+            doc.lineWidth(0.6).moveTo(p.x1, p.y).lineTo(p.x2, p.y);
+            if (p.dashed) doc.dash(2, { space: 2 }).stroke().undash();
+            else doc.stroke();
+          } else if (p.t === 'image') {
+            doc.image(p.data, p.x, p.y, { width: p.w, height: p.h });
+          } else {
+            const runs = fontRuns(p.text);
+            // Tamil and Malayalam glyphs are reordered and merged by shaping, so viewers cannot
+            // rebuild the text from them: give such lines their text as typed, for copy and search.
+            const actual = runs.some((run) => SHAPED_SCRIPTS.has(run.font.key));
+            if (actual) doc.markContent('Span', { actual: p.text });
+            if (p.bold) doc.lineWidth(p.size * BOLD_STROKE);
+            let cx = p.x;
+            for (const run of runs) {
+              doc.font(run.font.key).fontSize(p.size);
+              doc.text(run.text, cx, p.y, {
+                lineBreak: false,
+                baseline: 'alphabetic',
+                ...(p.bold && { fill: true, stroke: true }),
+              });
+              cx += doc.widthOfString(run.text);
+            }
+            if (actual) doc.endMarkedContent();
           }
-          if (actual) doc.endMarkedContent();
         }
       }
+      doc.end();
+    } catch (err) {
+      fail(err);
     }
-    doc.end();
   });
 }

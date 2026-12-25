@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type TestAgent from 'supertest/lib/agent.js';
 import pg from 'pg';
+import sharp from 'sharp';
 import request from 'supertest';
 import { vi } from 'vitest';
 import { AuditService } from '../src/audit/audit.module.js';
@@ -1135,20 +1136,22 @@ describe('Billing (e2e)', () => {
         0xd9,
       ]);
       await putLogo(sof, 'image/jpeg').expect(415);
-      await putLogo(png().subarray(0, 30)).expect(400); // truncated
+      await putLogo(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00]), 'image/jpeg').expect(400); // truncated JPEG
+      await putLogo(png().subarray(0, 30)).expect(400); // truncated PNG
       await putLogo(Buffer.alloc(210 * 1024, 1)).expect(413);
       const settings = await agent.get('/api/v1/settings').expect(200);
       expect(settings.body.logoSha256).toBeNull();
     });
 
-    it('serves the logo and keeps each receipt on the logo it was issued with', async () => {
+    it('serves the sanitized logo (EXIF stripped, orientation preserved) and keeps each receipt on its original logo', async () => {
       const red = png(2, 1, [200, 30, 30]);
       const blue = png(2, 1, [30, 30, 200]);
       const set = await putLogo(red).expect(200);
-      expect(set.body.logoSha256).toBe(sha(red));
+      const redSha = set.body.logoSha256 as string;
+      expect(redSha).toMatch(/^[0-9a-f]{64}$/);
 
       const served = await agent
-        .get(`/api/v1/logos/${sha(red)}`)
+        .get(`/api/v1/logos/${redSha}`)
         .buffer(true)
         .parse(binary)
         .expect(200);
@@ -1157,10 +1160,16 @@ describe('Billing (e2e)', () => {
       expect(served.headers['cross-origin-resource-policy']).toBe(
         'cross-origin',
       );
-      expect(Buffer.compare(served.body as Buffer, red)).toBe(0);
+      expect(sha(served.body as Buffer)).toBe(redSha);
+      const redRaw = await sharp(served.body as Buffer)
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      expect(redRaw.info.width).toBe(2);
+      expect(redRaw.info.height).toBe(1);
+      expect([...redRaw.data.subarray(0, 3)]).toEqual([200, 30, 30]);
 
       const withRed = (await issue(simpleReceipt()).expect(201)).body;
-      expect(withRed.issuer.logoSha256).toBe(sha(red));
+      expect(withRed.issuer.logoSha256).toBe(redSha);
       for (const format of ['a4', 'thermal']) {
         const doc = (await pdf(withRed.id, format)).body as Buffer;
         expect(doc.toString('latin1')).toContain('/Subtype /Image');
@@ -1175,10 +1184,10 @@ describe('Billing (e2e)', () => {
 
       // The old receipt and its logo are untouched, and logos cannot be deleted.
       const again = await agent.get(`/api/v1/receipts/${withRed.id}`);
-      expect(again.body.issuer.logoSha256).toBe(sha(red));
-      await agent.get(`/api/v1/logos/${sha(red)}`).expect(200);
+      expect(again.body.issuer.logoSha256).toBe(redSha);
+      await agent.get(`/api/v1/logos/${redSha}`).expect(200);
       await expect(
-        prisma.logo.delete({ where: { sha256: sha(red) } }),
+        prisma.logo.delete({ where: { sha256: redSha } }),
       ).rejects.toThrow();
     });
 
@@ -1399,8 +1408,10 @@ describe('Billing (e2e)', () => {
           .send({ email: 'admin@test.local', password: 'TestPassword123!' })
           .expect(503);
         expect(failed.body).toEqual({ statusCode: 503, message: DB_NOT_SET_UP });
+        const reqId = failed.headers['x-request-id'];
+        expect(reqId).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
         expect(logged.mock.calls.map((c) => String(c[0]))).toContain(
-          'POST /api/v1/auth/login failed: database not set up: table gym_billing.admins is missing (P2021). Apply the migrations.',
+          `[${reqId}] POST /api/v1/auth/login failed: database not set up: table gym_billing.admins is missing (P2021). Apply the migrations.`,
         );
         // Said once at start too, not only as failing requests.
         await vi.waitFor(() =>
@@ -1411,6 +1422,31 @@ describe('Billing (e2e)', () => {
       } finally {
         logged.mockRestore();
         await bare.close();
+      }
+    });
+  });
+
+  describe('PDF rendering rate limit', () => {
+    it('allows 20 PDF downloads per minute per client and rejects the 21st with 429', async () => {
+      const saved = (await issue(simpleReceipt()).expect(201)).body as {
+        id: string;
+      };
+      const pdfApp = await createApp();
+      try {
+        const pdfAgent = await adminClient(pdfApp);
+        for (let i = 0; i < 20; i++) {
+          const res = await pdfAgent
+            .get(`/api/v1/receipts/${saved.id}/pdf?format=thermal`)
+            .buffer(true)
+            .parse(binary)
+            .expect(200);
+          expect((res.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+        }
+        await pdfAgent
+          .get(`/api/v1/receipts/${saved.id}/pdf?format=thermal`)
+          .expect(429);
+      } finally {
+        await pdfApp.close();
       }
     });
   });

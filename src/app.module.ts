@@ -48,9 +48,24 @@ const HEALTH_CATEGORY_LABEL: Record<DatabaseErrorCategory, string> = {
 export class HealthController {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Process liveness probe: zero database queries, safe for frequent host checks. */
+  @SkipThrottle()
+  @Get('live')
+  live(@Res({ passthrough: true }) res: Response) {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    return { status: 'ok', process: 'alive' };
+  }
+
+  /** Explicit readiness alias matching /api/v1/health. */
+  @SkipThrottle()
+  @Get('ready')
+  ready(@Res({ passthrough: true }) res: Response) {
+    return this.check(res);
+  }
+
   /**
    * 200 when the database is reachable and has every migration of this build applied;
-   * 503 when unreachable, pool-exhausted, timed out, auth-failed, or schema-unmigrated.
+   * 503 when shutting down, unreachable, pool-exhausted, timed out, auth-failed, or schema-unmigrated.
    */
   @SkipThrottle()
   @Get()
@@ -58,9 +73,20 @@ export class HealthController {
     // Fetchable by the web app even without CORS (also on a 503), so it can tell a stopped
     // server from one that refuses the page's address. The body says nothing secret.
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (this.prisma.isShuttingDown) {
+      throw new ServiceUnavailableException({
+        status: 'error',
+        database: 'down',
+        reason: 'shutting_down',
+        category: 'Server shutting down',
+        message: 'Server is shutting down. Please retry shortly.',
+      });
+    }
     let schema: Awaited<ReturnType<PrismaService['schemaStatus']>>;
     try {
-      schema = await this.prisma.schemaStatus();
+      // Fail fast on health probes so a downed DB returns 503 within one connect timeout
+      // instead of stacking retries past Render or uptime-monitor timeouts.
+      schema = await this.prisma.schemaStatus({ retries: 0 });
     } catch (e) {
       const problem = databaseProblem(e);
       const reason = problem?.category ?? 'database_unavailable';

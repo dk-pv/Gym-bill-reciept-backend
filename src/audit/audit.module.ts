@@ -30,13 +30,15 @@ import {
   type AuthenticatedRequest,
   Roles,
 } from '../auth/auth.guard.js';
-import { PrismaService } from '../database/prisma.service.js';
+import { describeError } from '../common/http.js';
+import { databaseProblem, PrismaService } from '../database/prisma.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { AdminRole } from '../generated/prisma/enums.js';
 
 export type AuditAction =
   | 'LOGIN'
   | 'LOGOUT'
+  | 'LOGIN_LOCKED_OUT'
   | 'RECEIPT_CREATED'
   | 'RECEIPT_REISSUED'
   | 'RECEIPT_VOIDED'
@@ -44,6 +46,23 @@ export type AuditAction =
   | 'RECEIPT_DOWNLOADED'
   | 'RECEIPT_PRINTED'
   | 'MEMBER_CREATED'
+  | 'MEMBER_UPDATED'
+  | 'MEMBER_RENEWED'
+  | 'MEMBER_ARCHIVED'
+  | 'MEMBER_RESTORED'
+  | 'PLAN_CREATED'
+  | 'PLAN_UPDATED'
+  | 'PLAN_ARCHIVED'
+  | 'PLAN_RESTORED'
+  | 'CATALOGUE_CREATED'
+  | 'CATALOGUE_UPDATED'
+  | 'SETTINGS_UPDATED'
+  | 'PAPER_SETTINGS_UPDATED'
+  | 'MEMBER_ID_SETTINGS_UPDATED'
+  | 'LOGO_UPDATED'
+  | 'LOGO_REMOVED'
+  | 'ASSET_UPLOADED'
+  | 'ASSET_REMOVED'
   | 'STAFF_CREATED'
   | 'STAFF_UPDATED'
   | 'STAFF_ACTIVATED'
@@ -111,8 +130,9 @@ export class AuditService {
     try {
       await this.prisma.auditLog.create({ data });
     } catch (e) {
+      const problem = databaseProblem(e);
       this.log.warn(
-        `Failed to record audit event ${input.action}: ${e instanceof Error ? e.message : 'unknown error'}`,
+        `Failed to record audit event ${input.action}: ${problem?.log ?? describeError(e)}`,
       );
     }
   }

@@ -385,6 +385,12 @@ export class PrismaService
 {
   private readonly log = new Logger('Database');
   private readonly pool: pg.Pool;
+  private shuttingDown = false;
+  private shutdownPromise: Promise<void> | null = null;
+
+  get isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
 
   constructor(config: AppConfig) {
     const pool = createPgPool(config.databaseUrl);
@@ -426,7 +432,11 @@ export class PrismaService
       try {
         return await fn();
       } catch (e) {
-        if (attempt >= maxRetries || !isTransientDatabaseError(e)) {
+        if (
+          this.shuttingDown ||
+          attempt >= maxRetries ||
+          !isTransientDatabaseError(e)
+        ) {
           throw e;
         }
         attempt++;
@@ -439,7 +449,7 @@ export class PrismaService
   }
 
   /** Whether every migration of this build is applied. Throws when the database is unreachable. */
-  async schemaStatus() {
+  async schemaStatus(options: { retries?: number } = {}) {
     return this.withRetry(async () => {
       const history = `${DB_SCHEMA}._prisma_migrations`;
       const [{ found }] = await this.$queryRaw<{ found: boolean }[]>`
@@ -453,7 +463,7 @@ export class PrismaService
         : [];
       const pending = MIGRATIONS.filter((m) => !applied.includes(m));
       return { ready: found && !pending.length, pending };
-    });
+    }, options.retries ?? 2);
   }
 
   /** Checked once at start, so a missing or shared database is reported plainly, not only as failing requests. */
@@ -497,11 +507,26 @@ export class PrismaService
     }
   }
 
-  async onModuleDestroy() {
-    await this.$disconnect().catch(() => {});
-    if (!this.pool.ended && !this.pool.ending) {
-      await this.pool.end().catch(() => {});
-    }
+  onModuleDestroy(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.shuttingDown = true;
+    this.shutdownPromise = (async () => {
+      try {
+        await this.$disconnect();
+      } catch (e) {
+        const tag = connectionErrorTag(e) ?? (e instanceof Error ? e.name : typeof e);
+        this.log.warn(`Prisma disconnect warning: ${tag}`);
+      }
+      if (!this.pool.ended && !this.pool.ending) {
+        try {
+          await this.pool.end();
+        } catch (e) {
+          const tag = connectionErrorTag(e) ?? (e instanceof Error ? e.name : typeof e);
+          this.log.warn(`Pool close warning: ${tag}`);
+        }
+      }
+    })();
+    return this.shutdownPromise;
   }
 }
 

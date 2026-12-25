@@ -1,5 +1,6 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { PrismaService } from '../src/database/prisma.service.js';
+import { resetMembershipSyncCache } from '../src/members/membership-schedule.js';
 import { addDurationYmd, istDate } from '../src/receipts/numbering.js';
 import {
   adminClient,
@@ -1774,6 +1775,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     ).body as { id: string; memberCode: string; name: string };
 
     // Verify list auto-marks expired member as EXPIRED even with no prior login/action on expiry day.
+    resetMembershipSyncCache(prisma);
     const expListCheck = (
       await admin.get(`/api/v1/members?q=${encodeURIComponent(expiredMember.memberCode)}`).expect(200)
     ).body as { data: Array<{ id: string; status: string }> };

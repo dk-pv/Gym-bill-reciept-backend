@@ -29,6 +29,10 @@ import { AuditService } from '../audit/audit.module.js';
 import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
 import { AuthService } from '../auth/auth.service.js';
 import {
+  STRONG_PASSWORD_MESSAGE,
+  STRONG_PASSWORD_PATTERN,
+} from '../common/password.js';
+import {
   IsInternationalPhone,
   normalizeInternationalPhone,
 } from '../common/phone.js';
@@ -40,9 +44,6 @@ import {
 import { Prisma } from '../generated/prisma/client.js';
 
 const ADMINS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."admins"`);
-const STRONG_PASSWORD_PATTERN = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,200}$/;
-const STRONG_PASSWORD_MESSAGE =
-  'Password must be at least 8 characters and include uppercase, lowercase, and a number.';
 
 const trimLower = () =>
   Transform(({ value }: { value: unknown }) =>

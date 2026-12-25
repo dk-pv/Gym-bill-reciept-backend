@@ -4,7 +4,12 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppConfig } from './config.js';
-import { CSRF_HEADER, QuietErrorsFilter } from './common/http.js';
+import {
+  CSRF_HEADER,
+  QuietErrorsFilter,
+  REQUEST_ID_HEADER,
+  requestCorrelationMiddleware,
+} from './common/http.js';
 
 /** Pass to NestFactory.create: configureApp registers only the body parsers the API needs. */
 export const APP_OPTIONS: NestApplicationOptions = { bodyParser: false };
@@ -21,10 +26,14 @@ export const LOGO_TYPES = [
 ];
 
 /** HTTP setup shared by main.ts and the e2e tests, so tests exercise the real stack. */
-export function configureApp(app: NestExpressApplication) {
+export function configureApp(
+  app: NestExpressApplication,
+  options: { enableShutdownHooks?: boolean } = {},
+) {
   const config = app.get(AppConfig);
   app.setGlobalPrefix('api/v1');
   app.set('trust proxy', config.trustProxy);
+  app.use(requestCorrelationMiddleware);
   app.use(cookieParser());
   // Apply CORS and security headers before host validation so browser responses (including
   // preflights and 421/4xx errors) still carry CORS headers for approved origins only.
@@ -40,8 +49,13 @@ export function configureApp(app: NestExpressApplication) {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Idempotency-Key', CSRF_HEADER],
-    exposedHeaders: ['Content-Disposition'],
+    allowedHeaders: [
+      'Content-Type',
+      'Idempotency-Key',
+      CSRF_HEADER,
+      REQUEST_ID_HEADER,
+    ],
+    exposedHeaders: ['Content-Disposition', 'X-Request-Id'],
     maxAge: 600,
     optionsSuccessStatus: 204,
   });
@@ -84,6 +98,8 @@ export function configureApp(app: NestExpressApplication) {
     }),
   );
   app.useGlobalFilters(new QuietErrorsFilter(app.getHttpAdapter()));
-  app.enableShutdownHooks();
+  if (options.enableShutdownHooks !== false) {
+    app.enableShutdownHooks();
+  }
   return config;
 }

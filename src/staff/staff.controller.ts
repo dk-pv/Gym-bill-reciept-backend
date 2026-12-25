@@ -33,6 +33,10 @@ import { AuditService } from '../audit/audit.module.js';
 import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
 import { AuthService } from '../auth/auth.service.js';
 import {
+  STRONG_PASSWORD_MESSAGE,
+  STRONG_PASSWORD_PATTERN,
+} from '../common/password.js';
+import {
   IsInternationalPhone,
   normalizeInternationalPhone,
 } from '../common/phone.js';
@@ -76,11 +80,11 @@ class CreateStaffDto {
   mobile?: string | null;
 
   @IsString()
-  @Length(8, 200, { message: 'Password must be at least 8 characters.' })
+  @Matches(STRONG_PASSWORD_PATTERN, { message: STRONG_PASSWORD_MESSAGE })
   password: string;
 
   @IsString()
-  @Length(8, 200, { message: 'Confirm password is required.' })
+  @Length(1, 200, { message: 'Confirm password is required.' })
   confirmPassword: string;
 
   @IsOptional() @IsBoolean() active?: boolean;
@@ -111,11 +115,11 @@ class UpdateStaffDto {
 
 class ResetStaffPasswordDto {
   @IsString()
-  @Length(8, 200, { message: 'Password must be at least 8 characters.' })
+  @Matches(STRONG_PASSWORD_PATTERN, { message: STRONG_PASSWORD_MESSAGE })
   password: string;
 
   @IsString()
-  @Length(8, 200, { message: 'Confirm password is required.' })
+  @Length(1, 200, { message: 'Confirm password is required.' })
   confirmPassword: string;
 }
 

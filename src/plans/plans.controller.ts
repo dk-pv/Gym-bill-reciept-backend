@@ -30,8 +30,10 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import { AuditService } from '../audit/audit.module.js';
 import {
   AdminAuthGuard,
+  type AuthenticatedAdmin,
   type AuthenticatedRequest,
   Roles,
 } from '../auth/auth.guard.js';
@@ -80,7 +82,10 @@ class UpdateMembershipPlanDto extends PartialType(CreateMembershipPlanDto) {}
 
 @Injectable()
 export class PlansService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
 
   list(opts: { includeInactive: boolean; includeArchived: boolean }) {
     return this.prisma.withRetry(() =>
@@ -115,7 +120,7 @@ export class PlansService {
     return `PLAN_${Date.now().toString(36).toUpperCase()}`.slice(0, 30);
   }
 
-  async create(dto: CreateMembershipPlanDto) {
+  async create(dto: CreateMembershipPlanDto, actor?: AuthenticatedAdmin) {
     const name = dto.name.trim();
     const planCode = dto.planCode
       ? dto.planCode.trim().toUpperCase()
@@ -141,7 +146,7 @@ export class PlansService {
               active,
             },
           });
-          return tx.membershipPlan.create({
+          const plan = await tx.membershipPlan.create({
             data: {
               planCode,
               name,
@@ -155,6 +160,25 @@ export class PlansService {
               catalogueItemId: item.id,
             },
           });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'PLAN_CREATED',
+                targetType: 'membership_plan',
+                targetId: plan.id,
+                summary: `Created membership plan ${plan.planCode} (${plan.name})`,
+                metadata: {
+                  planCode: plan.planCode,
+                  pricingType: plan.pricingType,
+                  price: plan.price.toString(),
+                  active: plan.active,
+                },
+              },
+              tx,
+            );
+          }
+          return plan;
         },
         { maxWait: 10_000, timeout: 15_000 },
       );
@@ -168,7 +192,11 @@ export class PlansService {
     }
   }
 
-  async update(id: string, dto: UpdateMembershipPlanDto) {
+  async update(
+    id: string,
+    dto: UpdateMembershipPlanDto,
+    actor?: AuthenticatedAdmin,
+  ) {
     const existing = await this.prisma.membershipPlan.findUnique({
       where: { id },
     });
@@ -201,6 +229,9 @@ export class PlansService {
       existing.archivedAt !== null
         ? false
         : (dto.active ?? existing.active);
+    const changedFields = Object.keys(dto).filter(
+      (k) => dto[k as keyof UpdateMembershipPlanDto] !== undefined,
+    );
 
     try {
       return await this.prisma.$transaction(
@@ -216,7 +247,7 @@ export class PlansService {
               active: nextActive,
             },
           });
-          return tx.membershipPlan.update({
+          const updated = await tx.membershipPlan.update({
             where: { id },
             data: {
               ...(dto.planCode !== undefined
@@ -238,6 +269,27 @@ export class PlansService {
                 : {}),
             },
           });
+          if (actor) {
+            await this.audit.record(
+              {
+                actor,
+                action: 'PLAN_UPDATED',
+                targetType: 'membership_plan',
+                targetId: updated.id,
+                summary: `Updated membership plan ${updated.planCode} (${updated.name})`,
+                metadata: {
+                  planCode: updated.planCode,
+                  changedFields,
+                  previousPrice: existing.price.toString(),
+                  price: updated.price.toString(),
+                  previousActive: existing.active,
+                  active: updated.active,
+                },
+              },
+              tx,
+            );
+          }
+          return updated;
         },
         { maxWait: 10_000, timeout: 15_000 },
       );
@@ -251,7 +303,7 @@ export class PlansService {
     }
   }
 
-  async archive(id: string) {
+  async archive(id: string, actor?: AuthenticatedAdmin) {
     const existing = await this.prisma.membershipPlan.findUnique({
       where: { id },
     });
@@ -262,16 +314,30 @@ export class PlansService {
           where: { id: existing.catalogueItemId },
           data: { active: false },
         });
-        return tx.membershipPlan.update({
+        const archived = await tx.membershipPlan.update({
           where: { id },
           data: { active: false, archivedAt: existing.archivedAt ?? new Date() },
         });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'PLAN_ARCHIVED',
+              targetType: 'membership_plan',
+              targetId: archived.id,
+              summary: `Archived membership plan ${archived.planCode} (${archived.name})`,
+              metadata: { planCode: archived.planCode },
+            },
+            tx,
+          );
+        }
+        return archived;
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
   }
 
-  async restore(id: string) {
+  async restore(id: string, actor?: AuthenticatedAdmin) {
     const existing = await this.prisma.membershipPlan.findUnique({
       where: { id },
     });
@@ -282,10 +348,24 @@ export class PlansService {
           where: { id: existing.catalogueItemId },
           data: { active: true },
         });
-        return tx.membershipPlan.update({
+        const restored = await tx.membershipPlan.update({
           where: { id },
           data: { active: true, archivedAt: null },
         });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'PLAN_RESTORED',
+              targetType: 'membership_plan',
+              targetId: restored.id,
+              summary: `Restored membership plan ${restored.planCode} (${restored.name})`,
+              metadata: { planCode: restored.planCode },
+            },
+            tx,
+          );
+        }
+        return restored;
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
@@ -323,8 +403,11 @@ export class PlansController {
 
   @Post()
   @Roles('ADMIN')
-  create(@Body() dto: CreateMembershipPlanDto) {
-    return this.plans.create(dto);
+  create(
+    @Body() dto: CreateMembershipPlanDto,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    return this.plans.create(dto, req?.admin);
   }
 
   @Patch(':id')
@@ -332,22 +415,29 @@ export class PlansController {
   update(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateMembershipPlanDto,
+    @Req() req?: AuthenticatedRequest,
   ) {
-    return this.plans.update(id, dto);
+    return this.plans.update(id, dto, req?.admin);
   }
 
   @Post(':id/archive')
   @Roles('ADMIN')
   @HttpCode(200)
-  archive(@Param('id', ParseUUIDPipe) id: string) {
-    return this.plans.archive(id);
+  archive(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    return this.plans.archive(id, req?.admin);
   }
 
   @Post(':id/restore')
   @Roles('ADMIN')
   @HttpCode(200)
-  restore(@Param('id', ParseUUIDPipe) id: string) {
-    return this.plans.restore(id);
+  restore(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    return this.plans.restore(id, req?.admin);
   }
 }
 

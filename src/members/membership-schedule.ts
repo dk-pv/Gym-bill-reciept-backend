@@ -223,16 +223,85 @@ export async function syncMemberMembershipState(
   }
 }
 
+export const MEMBERSHIP_SYNC_TTL_MS = 60_000;
+
+interface SyncCacheEntry {
+  todayYmd: string;
+  syncedAtMs: number;
+  inFlight: Promise<void> | null;
+}
+
+export interface SyncMembershipsOptions {
+  force?: boolean;
+  ttlMs?: number;
+}
+
+let syncCache = new WeakMap<object, SyncCacheEntry>();
+
+/** Clears cached bulk-sync state (targeted to one Prisma client or globally). */
+export function resetMembershipSyncCache(db?: object): void {
+  if (db) {
+    syncCache.delete(db);
+  } else {
+    syncCache = new WeakMap();
+  }
+}
+
 /**
  * Bulk idempotent sync across all members using Asia/Kolkata calendar date.
- * Used before member list/search and dashboard counts so expired memberships
- * transition and queued upcoming memberships activate automatically even if
- * nobody opens the app on the exact expiry date.
+ * Coalesces concurrent calls and skips redundant bulk UPDATEs within a short
+ * TTL for the same IST day, while re-running immediately whenever the IST
+ * calendar date rolls over (or when `options.force` is true).
  */
 export async function syncAllMemberMemberships(
   db: Db,
   todayYmd = istDate(new Date()),
+  options?: SyncMembershipsOptions,
 ): Promise<void> {
+  const ttlMs = options?.ttlMs ?? MEMBERSHIP_SYNC_TTL_MS;
+  const force = options?.force ?? false;
+  const now = Date.now();
+  const entry = syncCache.get(db);
+
+  if (!force && entry && entry.todayYmd === todayYmd) {
+    if (entry.inFlight) return entry.inFlight;
+    if (ttlMs > 0 && now - entry.syncedAtMs < ttlMs) return;
+  }
+
+  const run = runBulkMembershipSync(db, todayYmd).then(
+    () => {
+      const current = syncCache.get(db);
+      if (!current || current.todayYmd <= todayYmd) {
+        syncCache.set(db, {
+          todayYmd,
+          syncedAtMs: Date.now(),
+          inFlight: null,
+        });
+      }
+    },
+    (err) => {
+      const current = syncCache.get(db);
+      if (current?.inFlight === run) {
+        syncCache.set(db, {
+          todayYmd: current.todayYmd,
+          syncedAtMs: current.syncedAtMs,
+          inFlight: null,
+        });
+      }
+      throw err;
+    },
+  );
+
+  syncCache.set(db, {
+    todayYmd,
+    syncedAtMs: entry?.todayYmd === todayYmd ? entry.syncedAtMs : 0,
+    inFlight: run,
+  });
+
+  return run;
+}
+
+async function runBulkMembershipSync(db: Db, todayYmd: string): Promise<void> {
   // 1. Mark passed scheduled periods as EXPIRED.
   await db.$executeRaw`
     UPDATE ${HISTORY_TABLE}

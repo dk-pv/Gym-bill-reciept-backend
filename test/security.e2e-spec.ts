@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppConfig } from '../src/config.js';
+import { AuthService, SESSION_RETENTION_MS } from '../src/auth/auth.service.js';
 import {
   DB_AUTH_FAILED,
   DB_POOL_EXHAUSTED,
@@ -411,6 +412,409 @@ describe('Security without login (e2e)', () => {
       else process.env.COOKIE_SECURE = prevSecure;
       if (prevPartitioned === undefined) delete process.env.COOKIE_PARTITIONED;
       else process.env.COOKIE_PARTITIONED = prevPartitioned;
+    }
+  });
+
+  it('supports same-origin proxy cookies (SameSite=Lax, non-Partitioned) with strict forwarded Origin and CSRF checks', async () => {
+    const prevSameSite = process.env.COOKIE_SAME_SITE;
+    const prevSecure = process.env.COOKIE_SECURE;
+    const prevPartitioned = process.env.COOKIE_PARTITIONED;
+    const prevOrigins = process.env.CORS_ORIGINS;
+    process.env.COOKIE_SAME_SITE = 'lax';
+    process.env.COOKIE_SECURE = 'true';
+    process.env.COOKIE_PARTITIONED = 'false';
+    process.env.CORS_ORIGINS = 'https://gym-bill-reciept.vercel.app';
+    let proxyApp: NestExpressApplication | undefined;
+    try {
+      proxyApp = await createApp();
+      await adminClient(app);
+      const trustedHeaders = {
+        'x-csrf-protection': '1',
+        origin: 'https://gym-bill-reciept.vercel.app',
+      };
+
+      // Untrusted forwarded Origin or missing CSRF header must be blocked with 403.
+      await client(proxyApp)
+        .post('/api/v1/auth/login')
+        .set({ 'x-csrf-protection': '1', origin: 'https://evil.example' })
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(403);
+      await client(proxyApp)
+        .post('/api/v1/auth/login')
+        .set({ origin: 'https://gym-bill-reciept.vercel.app' })
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(403);
+
+      // Trusted forwarded Origin + CSRF succeeds and emits first-party Lax cookies (no Partitioned).
+      const api = client(proxyApp);
+      const loginRes = await api
+        .post('/api/v1/auth/login')
+        .set(trustedHeaders)
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(200);
+      const loginCookies = loginRes.headers['set-cookie'] as unknown as string[];
+      expect(loginCookies).toHaveLength(2);
+      for (const c of loginCookies) {
+        expect(c).toContain('HttpOnly');
+        expect(c).toContain('Secure');
+        expect(c).toContain('SameSite=Lax');
+        expect(c).not.toContain('Partitioned');
+        expect(c).not.toContain('Domain=');
+      }
+
+      // Refresh and logout with forwarded trusted Origin emit matching Lax cookies.
+      const cookieHeader = loginCookies.map((c) => c.split(';')[0]).join('; ');
+      const refreshRes = await client(proxyApp)
+        .post('/api/v1/auth/refresh')
+        .set({ ...trustedHeaders, Cookie: cookieHeader })
+        .expect(200);
+      const refreshedCookies = refreshRes.headers['set-cookie'] as unknown as string[];
+      for (const c of refreshedCookies) {
+        expect(c).toContain('SameSite=Lax');
+        expect(c).not.toContain('Partitioned');
+      }
+
+      const refreshedHeader = refreshedCookies.map((c) => c.split(';')[0]).join('; ');
+      const logoutRes = await client(proxyApp)
+        .post('/api/v1/auth/logout')
+        .set({ ...trustedHeaders, Cookie: refreshedHeader })
+        .expect(200);
+      const clearedCookies = logoutRes.headers['set-cookie'] as unknown as string[];
+      for (const c of clearedCookies) {
+        expect(c).toContain('SameSite=Lax');
+        expect(c).not.toContain('Partitioned');
+      }
+    } finally {
+      if (proxyApp) await proxyApp.close();
+      if (prevSameSite === undefined) delete process.env.COOKIE_SAME_SITE;
+      else process.env.COOKIE_SAME_SITE = prevSameSite;
+      if (prevSecure === undefined) delete process.env.COOKIE_SECURE;
+      else process.env.COOKIE_SECURE = prevSecure;
+      if (prevPartitioned === undefined) delete process.env.COOKIE_PARTITIONED;
+      else process.env.COOKIE_PARTITIONED = prevPartitioned;
+      if (prevOrigins === undefined) delete process.env.CORS_ORIGINS;
+      else process.env.CORS_ORIGINS = prevOrigins;
+    }
+  });
+
+  it('seeds admins via scripts/seed-admin.mjs using email-only auth and strong password checks', async () => {
+    const dbUrl = process.env.DATABASE_URL!;
+    const runSeed = (envOverrides: Record<string, string>, args: string[] = []) => {
+      try {
+        const stdout = execFileSync(process.execPath, ['scripts/seed-admin.mjs', ...args], {
+          cwd: process.cwd(),
+          env: { ...process.env, DATABASE_URL: dbUrl, ...envOverrides },
+          encoding: 'utf8',
+        });
+        return { ok: true, output: stdout };
+      } catch (e) {
+        const err = e as { stdout?: string; stderr?: string };
+        return { ok: false, output: `${err.stdout ?? ''}${err.stderr ?? ''}` };
+      }
+    };
+
+    // Missing ADMIN_EMAIL rejected cleanly.
+    const missingEmail = runSeed({ ADMIN_EMAIL: '', ADMIN_PASSWORD: 'StrongPassword1!' });
+    expect(missingEmail.ok).toBe(false);
+    expect(missingEmail.output).toContain('ADMIN_EMAIL is required');
+
+    // Weak password rejected cleanly (using --force so existing admin count doesn't short-circuit).
+    const weakPw = runSeed(
+      { ADMIN_EMAIL: 'Seed.Verify@Test.Local', ADMIN_PASSWORD: 'weakpassword' },
+      ['--force'],
+    );
+    expect(weakPw.ok).toBe(false);
+    expect(weakPw.output).toContain('uppercase, lowercase, and a number');
+
+    const secretPw = 'SeedVerifyPass123!';
+    const prisma = app.get(PrismaService);
+    try {
+      // Valid seed normalizes email to lowercase, creates ADMIN, and never prints secrets.
+      const seeded = runSeed(
+        {
+          ADMIN_EMAIL: '  Seed.Verify@Test.Local  ',
+          ADMIN_FULL_NAME: 'Seeded Admin',
+          ADMIN_PASSWORD: secretPw,
+        },
+        ['--force'],
+      );
+      expect(seeded.ok).toBe(true);
+      expect(seeded.output).toContain('Admin ready: seed.verify@test.local (ADMIN)');
+      expect(seeded.output).not.toContain(secretPw);
+      expect(seeded.output).not.toContain('$argon2id$');
+
+      // Re-running without --force preserves existing credentials without overwriting.
+      const skipped = runSeed({
+        ADMIN_EMAIL: 'seed.verify@test.local',
+        ADMIN_PASSWORD: 'DifferentPassword999!',
+      });
+      expect(skipped.ok).toBe(true);
+      expect(skipped.output).toContain('Skipping without overwriting');
+
+      // Seeded admin logs in cleanly using the original normalized email and password.
+      await client(app)
+        .post('/api/v1/auth/login')
+        .set(CSRF)
+        .send({ email: 'seed.verify@test.local', password: secretPw })
+        .expect(200);
+    } finally {
+      const created = await prisma.adminUser.findFirst({
+        where: { email: 'seed.verify@test.local' },
+        select: { id: true },
+      });
+      if (created) {
+        await prisma.auditLog.deleteMany({ where: { actorId: created.id } });
+        await prisma.adminSession.deleteMany({ where: { adminId: created.id } });
+        await prisma.adminUser.delete({ where: { id: created.id } });
+      }
+    }
+  });
+
+  it('applies per-account login backoff across rotating IPs and records LOGIN_LOCKED_OUT without leaking unknown input', async () => {
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = '1';
+    let backoffApp: NestExpressApplication | undefined;
+    try {
+      backoffApp = await createApp();
+      const prisma = backoffApp.get(PrismaService);
+      const auth = backoffApp.get(AuthService);
+      const api = client(backoffApp);
+
+      // 5 wrong attempts return 401; 6th returns 429 with Retry-After and writes LOGIN_LOCKED_OUT.
+      for (let i = 1; i <= 5; i++) {
+        await api
+          .post('/api/v1/auth/login')
+          .set({ ...CSRF, 'X-Forwarded-For': `203.0.113.${i}` })
+          .send({ email: TEST_ADMIN.email, password: 'WrongPassword1!' })
+          .expect(401);
+      }
+      const lockedKnown = await api
+        .post('/api/v1/auth/login')
+        .set({ ...CSRF, 'X-Forwarded-For': '203.0.113.6' })
+        .send({ email: TEST_ADMIN.email, password: 'WrongPassword1!' })
+        .expect(429);
+      expect(Number(lockedKnown.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+      // Even the correct password is blocked while cooldown is active.
+      await api
+        .post('/api/v1/auth/login')
+        .set({ ...CSRF, 'X-Forwarded-For': '203.0.113.7' })
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(429);
+
+      // Unknown email follows the exact same 429 backoff without logging raw input text.
+      const unknownEmail = 'secret-typo-not-an-account@test.local';
+      for (let i = 1; i <= 5; i++) {
+        await api
+          .post('/api/v1/auth/login')
+          .set({ ...CSRF, 'X-Forwarded-For': `203.0.113.${20 + i}` })
+          .send({ email: unknownEmail, password: 'WrongPassword1!' })
+          .expect(401);
+      }
+      const lockedUnknown = await api
+        .post('/api/v1/auth/login')
+        .set({ ...CSRF, 'X-Forwarded-For': '203.0.113.26' })
+        .send({ email: unknownEmail, password: 'WrongPassword1!' })
+        .expect(429);
+      expect(Number(lockedUnknown.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+      const lockLogs = await prisma.auditLog.findMany({
+        where: { action: 'LOGIN_LOCKED_OUT' },
+      });
+      expect(lockLogs.length).toBeGreaterThanOrEqual(2);
+      const serialized = JSON.stringify(lockLogs);
+      expect(serialized).not.toContain(unknownEmail);
+      expect(serialized).not.toContain('WrongPassword1!');
+
+      // Reset clears backoff so valid login works cleanly again.
+      auth.resetLoginBackoff();
+      await api
+        .post('/api/v1/auth/login')
+        .set({ ...CSRF, 'X-Forwarded-For': '203.0.113.30' })
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(200);
+
+      await prisma.auditLog.deleteMany({ where: { action: 'LOGIN_LOCKED_OUT' } });
+    } finally {
+      if (backoffApp) await backoffApp.close();
+      if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrustProxy;
+    }
+  });
+
+  it('prunes only sessions expired or revoked more than 30 days ago', async () => {
+    const prisma = app.get(PrismaService);
+    const auth = app.get(AuthService);
+    const adminRow = await prisma.adminUser.findFirstOrThrow({
+      where: { email: TEST_ADMIN.email },
+      select: { id: true },
+    });
+
+    const now = new Date();
+    const oldDate = new Date(now.getTime() - SESSION_RETENTION_MS - 60_000);
+    const recentDate = new Date(now.getTime() - SESSION_RETENTION_MS + 60 * 60_000);
+    const futureDate = new Date(now.getTime() + 7 * 24 * 60 * 60_000);
+
+    const makeSession = (tag: string, expiresAt: Date, revokedAt: Date | null) =>
+      prisma.adminSession.create({
+        data: {
+          adminId: adminRow.id,
+          refreshTokenHash: tag.padEnd(64, 'a'),
+          expiresAt,
+          revokedAt,
+        },
+        select: { id: true },
+      });
+
+    const oldExpired = await makeSession('old_exp_', oldDate, null);
+    const oldRevoked = await makeSession('old_rev_', futureDate, oldDate);
+    const recentExpired = await makeSession('rec_exp_', recentDate, null);
+    const recentRevoked = await makeSession('rec_rev_', futureDate, recentDate);
+    const active = await makeSession('act_ses_', futureDate, null);
+
+    try {
+      const pruned = await auth.pruneExpiredSessions(now);
+      expect(pruned).toBeGreaterThanOrEqual(2);
+
+      const remaining = await prisma.adminSession.findMany({
+        where: {
+          id: {
+            in: [
+              oldExpired.id,
+              oldRevoked.id,
+              recentExpired.id,
+              recentRevoked.id,
+              active.id,
+            ],
+          },
+        },
+        select: { id: true },
+      });
+      const ids = remaining.map((r) => r.id);
+      expect(ids).not.toContain(oldExpired.id);
+      expect(ids).not.toContain(oldRevoked.id);
+      expect(ids).toContain(recentExpired.id);
+      expect(ids).toContain(recentRevoked.id);
+      expect(ids).toContain(active.id);
+    } finally {
+      await prisma.adminSession.deleteMany({
+        where: {
+          id: {
+            in: [
+              oldExpired.id,
+              oldRevoked.id,
+              recentExpired.id,
+              recentRevoked.id,
+              active.id,
+            ],
+          },
+        },
+      });
+    }
+  });
+
+  it('separates liveness from readiness, fails fast on health probes, and returns safe X-Request-Id headers', async () => {
+    const api = client(app);
+    const prisma = app.get(PrismaService);
+
+    // Generates safe correlation ID when absent, preserves valid one, replaces unsafe one.
+    const generated = await api.get('/api/v1/health/live').expect(200, {
+      status: 'ok',
+      process: 'alive',
+    });
+    expect(generated.headers['x-request-id']).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+    const echoed = await api
+      .get('/api/v1/health/live')
+      .set('X-Request-Id', 'req_trace.123-abc')
+      .expect(200);
+    expect(echoed.headers['x-request-id']).toBe('req_trace.123-abc');
+    const replaced = await api
+      .get('/api/v1/health/live')
+      .set('X-Request-Id', 'bad id with spaces!')
+      .expect(200);
+    expect(replaced.headers['x-request-id']).not.toBe('bad id with spaces!');
+    expect(replaced.headers['x-request-id']).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+
+    // Liveness stays 200 even when database readiness fails; /health passes retries: 0.
+    const schemaSpy = vi
+      .spyOn(prisma, 'schemaStatus')
+      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+    try {
+      await api.get('/api/v1/health/live').expect(200);
+      await api.get('/api/v1/health').expect(503);
+      expect(schemaSpy).toHaveBeenCalledWith({ retries: 0 });
+    } finally {
+      schemaSpy.mockRestore();
+    }
+
+    // Readiness alias matches /api/v1/health and rejects with 503 when shutting down.
+    await api.get('/api/v1/health/ready').expect(200, {
+      status: 'ok',
+      database: 'up',
+      schema: 'ready',
+    });
+    const shutdownSpy = vi
+      .spyOn(prisma, 'isShuttingDown', 'get')
+      .mockReturnValue(true);
+    try {
+      const rShut = await api.get('/api/v1/health/ready').expect(503);
+      expect(rShut.body).toMatchObject({
+        status: 'error',
+        database: 'down',
+        reason: 'shutting_down',
+      });
+    } finally {
+      shutdownSpy.mockRestore();
+    }
+  });
+
+  it('maps uncaught Prisma constraint errors safely and hides internal error details on 500', async () => {
+    const admin = await adminClient(app);
+    const prisma = app.get(PrismaService);
+    const secret = 'SENSITIVE_DB_DETAIL_DO_NOT_LEAK_999';
+
+    // P2002 -> 409 without leaking secret message
+    const dupSpy = vi
+      .spyOn(prisma.catalogueItem, 'findMany')
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError(secret, {
+          code: 'P2002',
+          clientVersion: '7.10.1',
+        }),
+      )
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError(secret, {
+          code: 'P2025',
+          clientVersion: '7.10.1',
+        }),
+      )
+      .mockRejectedValueOnce(
+        new Prisma.PrismaClientKnownRequestError(secret, {
+          code: 'P2003',
+          clientVersion: '7.10.1',
+        }),
+      )
+      .mockRejectedValueOnce(new Error(secret));
+    try {
+      const r409 = await admin.get('/api/v1/catalogue').expect(409);
+      expect(JSON.stringify(r409.body)).not.toContain(secret);
+      expect(r409.headers['x-request-id']).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+
+      const r404 = await admin.get('/api/v1/catalogue').expect(404);
+      expect(JSON.stringify(r404.body)).not.toContain(secret);
+
+      const r400 = await admin.get('/api/v1/catalogue').expect(400);
+      expect(JSON.stringify(r400.body)).not.toContain(secret);
+
+      const r500 = await admin.get('/api/v1/catalogue').expect(500);
+      expect(r500.body).toEqual({
+        statusCode: 500,
+        message: 'Internal server error',
+      });
+      expect(JSON.stringify(r500.body)).not.toContain(secret);
+      expect(JSON.stringify(r500.body)).not.toContain('stack');
+    } finally {
+      dupSpy.mockRestore();
     }
   });
 });

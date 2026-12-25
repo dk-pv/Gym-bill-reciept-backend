@@ -1,4 +1,5 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { AuthService } from '../src/auth/auth.service.js';
 import { PrismaService } from '../src/database/prisma.service.js';
 import { AdminsService } from '../src/staff/admins.controller.js';
 import {
@@ -150,6 +151,20 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
         confirmPassword: 'OtherPassword123!',
       })
       .expect(400);
+
+    // Weak staff passwords must be rejected with the shared password rule.
+    for (const weak of ['12345678', 'alllowercase1', 'ALLUPPERCASE1', 'NoDigitsHere!']) {
+      await admin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'Weak Staff',
+          email: 'weakstaff@test.local',
+          password: weak,
+          confirmPassword: weak,
+        })
+        .expect(400);
+    }
 
     // 2. Admin creates two STAFF accounts with email + password (no passwordHash or username leaked).
     const s1Res = await admin
@@ -471,6 +486,16 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
         .set(CSRF)
         .send({ email: 'arjun.staff@test.local', password: 'ArjunPassword123!' })
         .expect(200);
+      // Weak password rejected on staff reset too.
+      await freshAdmin
+        .post(`/api/v1/admin/staff/${arjun.id}/reset-password`)
+        .set(CSRF)
+        .send({
+          password: 'password123',
+          confirmPassword: 'password123',
+        })
+        .expect(400);
+
       await freshAdmin
         .post(`/api/v1/admin/staff/${arjun.id}/reset-password`)
         .set(CSRF)
@@ -499,6 +524,31 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
         await sThird.get('/api/v1/auth/me').expect(401);
       } finally {
         await third.close();
+      }
+
+      // Legacy weaker password already stored in DB must still be accepted by LoginDto.
+      const auth = third.get(AuthService);
+      const legacyHash = await auth.hashPassword('legacyweak');
+      const legacy = await prisma.adminUser.create({
+        data: {
+          fullName: 'Legacy Staff',
+          email: 'legacy.staff@test.local',
+          passwordHash: legacyHash,
+          role: 'STAFF',
+          active: true,
+        },
+        select: { id: true },
+      });
+      try {
+        await client(third)
+          .post('/api/v1/auth/login')
+          .set(CSRF)
+          .send({ email: 'legacy.staff@test.local', password: 'legacyweak' })
+          .expect(200);
+      } finally {
+        await prisma.auditLog.deleteMany({ where: { actorId: legacy.id } });
+        await prisma.adminSession.deleteMany({ where: { adminId: legacy.id } });
+        await prisma.adminUser.delete({ where: { id: legacy.id } });
       }
 
       // Verify audit logs capture all key events without exposing sensitive secrets.

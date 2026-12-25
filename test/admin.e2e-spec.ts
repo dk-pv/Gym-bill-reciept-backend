@@ -273,7 +273,11 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       where: { id: uploaded.body.id },
     });
     expect(dbAsset.storageProvider).toBe('postgres');
-    expect(Buffer.from(dbAsset.data!).equals(webp)).toBe(true);
+    const assetMeta = await sharp(Buffer.from(dbAsset.data!)).metadata();
+    expect(assetMeta.format).toBe('webp');
+    expect(assetMeta.width).toBe(4);
+    expect(assetMeta.height).toBe(4);
+    expect(assetMeta.exif).toBeUndefined();
 
     const served = await anon
       .get(`/api/v1${uploaded.body.url}`)
@@ -626,5 +630,222 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .then((res) => {
         expect(res.body.data).toEqual([]);
       });
+  });
+
+  it('records transaction-safe, PII-free audit logs for member, plan, catalogue, settings, and asset mutations', async () => {
+    const secretAddress = '999 Private Street Apartment 7B';
+    const secretEmail = 'private.member.audit@test.local';
+    const secretMobile = '+91 9877711223';
+    const secretNotes = 'VIP confidential medical note';
+
+    const member = await admin
+      .post('/api/v1/members')
+      .set(CSRF)
+      .send({
+        name: 'Audit Trail Member',
+        mobile: secretMobile,
+        email: secretEmail,
+        address: secretAddress,
+        notes: secretNotes,
+      })
+      .expect(201);
+    const memberId = member.body.id as string;
+
+    await admin
+      .patch(`/api/v1/members/${memberId}`)
+      .set(CSRF)
+      .send({ address: '1000 Updated Private Lane', notes: 'Updated private note' })
+      .expect(200);
+
+    const plan = await admin
+      .post('/api/v1/plans')
+      .set(CSRF)
+      .send({
+        name: 'Audit Trail Plan',
+        durationValue: 1,
+        durationUnit: 'MONTHS',
+        pricingType: 'FIXED',
+        price: '1800',
+      })
+      .expect(201);
+    const planId = plan.body.id as string;
+
+    await admin
+      .patch(`/api/v1/plans/${planId}`)
+      .set(CSRF)
+      .send({ price: '2000' })
+      .expect(200);
+
+    await admin
+      .post(`/api/v1/members/${memberId}/renew`)
+      .set(CSRF)
+      .send({ membershipPlanId: planId })
+      .expect(200);
+
+    await admin.post(`/api/v1/members/${memberId}/archive`).set(CSRF).expect(200);
+    await admin.post(`/api/v1/members/${memberId}/restore`).set(CSRF).expect(200);
+
+    await admin.post(`/api/v1/plans/${planId}/archive`).set(CSRF).expect(200);
+    await admin.post(`/api/v1/plans/${planId}/restore`).set(CSRF).expect(200);
+
+    const product = await admin
+      .post('/api/v1/catalogue')
+      .set(CSRF)
+      .send({ name: 'Audit Trail Shaker', price: '450', sacCode: '999723' })
+      .expect(201);
+    const productId = product.body.id as string;
+
+    await admin
+      .patch(`/api/v1/catalogue/${productId}`)
+      .set(CSRF)
+      .send({ price: '499' })
+      .expect(200);
+
+    await admin
+      .put('/api/v1/settings/paper')
+      .set(CSRF)
+      .send({ paperWidthMm: 80 })
+      .expect(200);
+
+    await admin
+      .put('/api/v1/settings/member-id')
+      .set(CSRF)
+      .send({
+        memberIdPrefix: 'BNB',
+        memberIdSeparator: '-',
+        memberIdDigits: 4,
+        memberIdStartNumber: 1,
+        memberIdYearMode: 'NONE',
+      })
+      .expect(200);
+
+    await admin
+      .put('/api/v1/settings/logo')
+      .set(CSRF)
+      .set('Content-Type', 'image/png')
+      .send(png())
+      .expect(200);
+
+    // Upload a JPEG with EXIF metadata and orientation=6; verify metadata is stripped & PDF renders.
+    const exifJpeg = await sharp({
+      create: { width: 12, height: 6, channels: 3, background: { r: 100, g: 120, b: 140 } },
+    })
+      .withMetadata({ orientation: 6, exif: { IFD0: { Make: 'TestCam' } } })
+      .jpeg()
+      .toBuffer();
+    const setJpeg = await admin
+      .put('/api/v1/settings/logo')
+      .set(CSRF)
+      .set('Content-Type', 'image/jpeg')
+      .send(exifJpeg)
+      .expect(200);
+    const jpegSha = setJpeg.body.logoSha256 as string;
+    const servedJpeg = await admin
+      .get(`/api/v1/logos/${jpegSha}`)
+      .buffer(true)
+      .parse(binary)
+      .expect(200);
+    expect(servedJpeg.headers['content-type']).toBe('image/jpeg');
+    const jpegMeta = await sharp(servedJpeg.body as Buffer).metadata();
+    expect(jpegMeta.exif).toBeUndefined();
+    expect(jpegMeta.orientation).toBeUndefined();
+    expect(jpegMeta.width).toBe(6);
+    expect(jpegMeta.height).toBe(12);
+    const qJpeg = await admin
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
+      .expect(200);
+    const rJpeg = await admin
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberId: testMemberId,
+        memberName: 'JPEG Logo Member',
+        items: [{ catalogueItemId: itemId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        quoteHash: qJpeg.body.quoteHash,
+      })
+      .expect(201);
+    const jpegPdf = await admin
+      .get(`/api/v1/receipts/${rJpeg.body.id}/pdf?format=thermal`)
+      .buffer(true)
+      .parse(binary)
+      .expect(200);
+    expect((jpegPdf.body as Buffer).toString('latin1')).toContain('/Subtype /Image');
+
+    await admin.delete('/api/v1/settings/logo').set(CSRF).expect(200);
+
+    const auditRows = await prisma.auditLog.findMany({
+      where: {
+        action: {
+          in: [
+            'MEMBER_CREATED',
+            'MEMBER_UPDATED',
+            'MEMBER_RENEWED',
+            'MEMBER_ARCHIVED',
+            'MEMBER_RESTORED',
+            'PLAN_CREATED',
+            'PLAN_UPDATED',
+            'PLAN_ARCHIVED',
+            'PLAN_RESTORED',
+            'CATALOGUE_CREATED',
+            'CATALOGUE_UPDATED',
+            'SETTINGS_UPDATED',
+            'PAPER_SETTINGS_UPDATED',
+            'MEMBER_ID_SETTINGS_UPDATED',
+            'LOGO_UPDATED',
+            'LOGO_REMOVED',
+            'ASSET_UPLOADED',
+            'ASSET_REMOVED',
+          ],
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const actions = new Set(auditRows.map((r) => r.action));
+    for (const expectedAction of [
+      'MEMBER_CREATED',
+      'MEMBER_UPDATED',
+      'MEMBER_RENEWED',
+      'MEMBER_ARCHIVED',
+      'MEMBER_RESTORED',
+      'PLAN_CREATED',
+      'PLAN_UPDATED',
+      'PLAN_ARCHIVED',
+      'PLAN_RESTORED',
+      'CATALOGUE_CREATED',
+      'CATALOGUE_UPDATED',
+      'SETTINGS_UPDATED',
+      'PAPER_SETTINGS_UPDATED',
+      'MEMBER_ID_SETTINGS_UPDATED',
+      'LOGO_UPDATED',
+      'LOGO_REMOVED',
+      'ASSET_UPLOADED',
+      'ASSET_REMOVED',
+    ]) {
+      expect(actions.has(expectedAction)).toBe(true);
+    }
+
+    // Confirm sensitive member/settings PII never lands in audit summaries or metadata.
+    const serialized = JSON.stringify(auditRows);
+    expect(serialized).not.toContain(secretAddress);
+    expect(serialized).not.toContain('1000 Updated Private Lane');
+    expect(serialized).not.toContain(secretEmail);
+    expect(serialized).not.toContain(secretMobile);
+    expect(serialized).not.toContain(secretNotes);
+    expect(serialized).not.toContain('Updated private note');
+
+    await prisma.catalogueItem
+      .update({ where: { id: productId }, data: { active: false } })
+      .catch(() => undefined);
+    await prisma.membershipPlan
+      .update({ where: { id: planId }, data: { active: false, archivedAt: new Date() } })
+      .catch(() => undefined);
+    await prisma.member
+      .update({ where: { id: memberId }, data: { status: 'ARCHIVED', archivedAt: new Date() } })
+      .catch(() => undefined);
   });
 });
