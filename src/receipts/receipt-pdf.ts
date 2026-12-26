@@ -390,10 +390,20 @@ function receiptBlocks(
   b.push(k.rule());
   const blankCustomer =
     !r.memberName?.trim() || r.memberName === '-' || r.memberName === 'Walk-in';
+  const walkInCustomer = r.memberName?.trim() === 'Walk-in Customer';
   b.push(
-    k.text(blankCustomer ? 'Customer: -' : `MEMBER: ${r.memberName}`, 'left'),
+    k.text(
+      blankCustomer
+        ? 'Customer: -'
+        : walkInCustomer
+          ? 'Customer: Walk-in Customer'
+          : `MEMBER: ${r.memberName}`,
+      'left',
+    ),
   );
-  b.push(k.text(`MEMBER ID: ${r.memberCode ?? '-'}`, 'left'));
+  if (!walkInCustomer) {
+    b.push(k.text(`MEMBER ID: ${r.memberCode ?? '-'}`, 'left'));
+  }
   b.push(k.text(`MEMBERSHIP: ${r.membershipType ?? '-'}`, 'left'));
   b.push(k.rule());
   for (const [i, item] of r.items.entries()) {
@@ -405,14 +415,14 @@ function receiptBlocks(
     const sublines: Block[] = [];
     if (item.ptSections && item.ptDurationMonths && item.ptRatePerSection) {
       sublines.push(
-        k.text(`Sections: ${item.ptSections}`, 'left', 0.9),
+        k.text(`Sessions: ${item.ptSections}`, 'left', 0.9),
         k.text(
           `Duration: ${item.ptDurationMonths} ${item.ptDurationMonths === 1 ? 'Month' : 'Months'}`,
           'left',
           0.9,
         ),
         k.text(
-          `Rate per Section: ${ptMoney(item.ptRatePerSection)}`,
+          `Rate per Session: ${ptMoney(item.ptRatePerSection)}`,
           'left',
           0.9,
         ),
@@ -468,13 +478,21 @@ function receiptBlocks(
     }
     b.push(k.stack(paymentRows));
   }
-  b.push(k.gap());
-  const validityLabel = issuer.validityLabel?.trim() || 'MEMBERSHIP VALID THRU';
-  b.push(
-    k.text(
-      `${validityLabel}: ${r.membershipEnd ? day(r.membershipEnd) : '-'}`,
-    ),
-  );
+  const isPtOnlyReceipt =
+    r.items.length > 0 &&
+    r.items.every((item) =>
+      Boolean(item.ptSections && item.ptDurationMonths && item.ptRatePerSection),
+    ) &&
+    !r.membershipEnd;
+  if (!isPtOnlyReceipt) {
+    b.push(k.gap());
+    const validityLabel = issuer.validityLabel?.trim() || 'MEMBERSHIP VALID THRU';
+    b.push(
+      k.text(
+        `${validityLabel}: ${r.membershipEnd ? day(r.membershipEnd) : '-'}`,
+      ),
+    );
+  }
   b.push(k.gap());
   if (r.reissuedFrom) {
     b.push(k.text(`Replaces ${r.reissuedFrom.receiptNumber}`, 'center', 0.9));

@@ -49,6 +49,7 @@ import { isPrismaError, PrismaService } from '../database/prisma.service.js';
 import { AssetKind, MemberIdYearMode } from '../generated/prisma/enums.js';
 import { formatMemberId, memberIdScopeKey } from '../members/member-id.js';
 import { assertDrawableImage } from '../receipts/receipt-pdf.js';
+import { MONEY_PATTERN } from '../common/money.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
 import { StorageService } from '../storage/storage.service.js';
 
@@ -127,6 +128,15 @@ class GymSettingsDto {
 
 class PaperSettingsDto {
   @Type(() => Number) @IsIn([80, 100, 120]) paperWidthMm: number;
+}
+
+class PersonalTrainingSettingsDto {
+  @IsBoolean() ptEnabled: boolean;
+  @IsOptional()
+  @Matches(MONEY_PATTERN, {
+    message: 'ptRatePerSession must be an amount like "300" or "300.00"',
+  })
+  ptRatePerSession?: string;
 }
 
 class MemberIdConfigDto {
@@ -362,6 +372,94 @@ export class SettingsController {
       }
       throw e;
     }
+  }
+
+  /** Current independent Personal Training status and authoritative per-session rate. */
+  @Get('personal-training')
+  @Roles('ADMIN', 'STAFF')
+  async getPersonalTraining() {
+    const s = await this.prisma.withRetry(() =>
+      this.prisma.gymSettings.findUnique({
+        where: { id: 1 },
+        select: { ptEnabled: true, ptRatePerSession: true },
+      }),
+    );
+    if (!s) {
+      throw new NotFoundException('Gym settings have not been configured yet');
+    }
+    return {
+      ptEnabled: s.ptEnabled,
+      ptRatePerSession: s.ptRatePerSession,
+    };
+  }
+
+  /** Enables/disables independent Personal Training and sets the per-session rate (ADMIN only). */
+  @Put('personal-training')
+  @Roles('ADMIN')
+  async putPersonalTraining(
+    @Body() dto: PersonalTrainingSettingsDto,
+    @Req() req?: AuthenticatedRequest,
+  ) {
+    const actor = req?.admin;
+    const updated = await this.prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.gymSettings.findUnique({
+          where: { id: 1 },
+          select: { id: true, ptEnabled: true, ptRatePerSession: true },
+        });
+        if (!existing) {
+          throw new NotFoundException(
+            'Gym settings have not been configured yet',
+          );
+        }
+        const nextRate =
+          dto.ptRatePerSession !== undefined
+            ? dto.ptRatePerSession
+            : existing.ptRatePerSession.toString();
+        if (dto.ptRatePerSession !== undefined && Number(dto.ptRatePerSession) <= 0) {
+          throw new BadRequestException(
+            'Price per session must be greater than 0',
+          );
+        }
+        if (dto.ptEnabled && Number(nextRate) <= 0) {
+          throw new BadRequestException(
+            'Enter a price per session before enabling Personal Training',
+          );
+        }
+        const saved = await tx.gymSettings.update({
+          where: { id: 1 },
+          data: {
+            ptEnabled: dto.ptEnabled,
+            ptRatePerSession: nextRate,
+          },
+          select: { ptEnabled: true, ptRatePerSession: true },
+        });
+        if (actor) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'PT_SETTINGS_UPDATED',
+              targetType: 'settings',
+              targetId: '1',
+              summary: `Updated Personal Training (${saved.ptEnabled ? 'active' : 'disabled'}, ₹${saved.ptRatePerSession.toString()}/session)`,
+              metadata: {
+                previousEnabled: existing.ptEnabled,
+                ptEnabled: saved.ptEnabled,
+                previousRate: existing.ptRatePerSession.toString(),
+                ptRatePerSession: saved.ptRatePerSession.toString(),
+              },
+            },
+            tx,
+          );
+        }
+        return saved;
+      },
+      { maxWait: 10_000, timeout: 15_000 },
+    );
+    return {
+      ptEnabled: updated.ptEnabled,
+      ptRatePerSession: updated.ptRatePerSession,
+    };
   }
 
   /** Updates Member ID generation format for future members (existing Member IDs stay untouched). */

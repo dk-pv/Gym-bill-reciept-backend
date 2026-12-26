@@ -164,7 +164,7 @@ export class ReceiptsService {
 
   private async buildQuote(db: Db, dto: QuoteReceiptDto) {
     const settings = await this.requireSettings(db);
-    const lines = await this.loadLines(db, dto.items);
+    const lines = await this.loadLines(db, dto.items, settings);
     const calc = this.calculate(lines, dto.discount, settings);
     const received = dto.amountReceived
       ? new Decimal(dto.amountReceived)
@@ -172,6 +172,7 @@ export class ReceiptsService {
     const quote = {
       ...calc,
       lines: calc.lines.map((l, i) => ({
+        ...(lines[i].itemType ? { itemType: lines[i].itemType } : {}),
         catalogueItemId: lines[i].item.id,
         name: lines[i].item.name,
         sacCode: lines[i].item.sacCode,
@@ -208,13 +209,8 @@ export class ReceiptsService {
     admin?: AuthenticatedAdmin,
   ): Promise<ReceiptDetail> {
     const requestHash = stableHash({ operation: reissue ?? 'create', dto });
-    const previous = await this.findReplay(idempotencyKey, requestHash);
+    const previous = await this.findReplay(idempotencyKey, requestHash, admin);
     if (previous) return previous;
-    if (!dto.memberId?.trim()) {
-      throw new BadRequestException(
-        'Please select a member before creating a receipt.',
-      );
-    }
     if (!dto.items?.length) {
       throw new BadRequestException(
         'Please add at least one plan or product to the receipt.',
@@ -252,17 +248,32 @@ export class ReceiptsService {
           }
           const payment = this.payment(dto, calc.total);
 
-          const linkedMember = await tx.member.findUnique({
-            where: { id: dto.memberId },
-            select: { id: true, status: true, name: true },
-          });
-          if (!linkedMember) {
-            throw new BadRequestException('Selected member was not found');
-          }
-          if (linkedMember.status === 'ARCHIVED') {
+          const isPtOnly =
+            lines.length > 0 && lines.every((l) => l.isPersonalTrainingLine);
+          if (!dto.memberId?.trim() && !isPtOnly) {
             throw new BadRequestException(
-              'Archived members cannot receive receipts until restored',
+              'Please select a member before creating a receipt.',
             );
+          }
+
+          let linkedMember: {
+            id: string;
+            status: string;
+            name: string;
+          } | null = null;
+          if (dto.memberId?.trim()) {
+            linkedMember = await tx.member.findUnique({
+              where: { id: dto.memberId },
+              select: { id: true, status: true, name: true },
+            });
+            if (!linkedMember) {
+              throw new BadRequestException('Selected member was not found');
+            }
+            if (linkedMember.status === 'ARCHIVED') {
+              throw new BadRequestException(
+                'Archived members cannot receive receipts until restored',
+              );
+            }
           }
           let linkedPlan: {
             id: string;
@@ -298,29 +309,120 @@ export class ReceiptsService {
             }
           }
 
-          // Serialize concurrent membership scheduling for this member inside the transaction.
-          await tx.$queryRaw`SELECT "id" FROM ${MEMBERS} WHERE "id" = ${linkedMember.id}::uuid FOR UPDATE`;
+          // Determine all affected members up front so row locks are always acquired
+          // in sorted UUID order before touching receipts (deadlock-free with hardDelete).
+          let originalMemberId: string | null = null;
+          if (reissue) {
+            const origRef = await tx.receipt.findUnique({
+              where: { id: reissue.originalId },
+              select: { memberId: true },
+            });
+            if (!origRef) {
+              throw new NotFoundException('Receipt to reissue not found');
+            }
+            originalMemberId = origRef.memberId;
+          }
+          const memberIdsToLock = [
+            ...new Set(
+              [linkedMember?.id, originalMemberId].filter(
+                (id): id is string => Boolean(id),
+              ),
+            ),
+          ].sort();
+          for (const memberId of memberIdsToLock) {
+            await tx.$queryRaw`SELECT "id" FROM ${MEMBERS} WHERE "id" = ${memberId}::uuid FOR UPDATE`;
+          }
+
+          const issuedAt = new Date();
+          const todayYmd = istDate(issuedAt);
 
           if (reissue) {
-            await this.voidForReissue(tx, reissue, admin);
-            await tx.membershipHistory.updateMany({
+            const originalReceipt = await this.voidForReissue(
+              tx,
+              reissue,
+              admin,
+            );
+            const activePeriodsToCancel = await tx.membershipHistory.findMany({
               where: {
                 receiptId: reissue.originalId,
                 status: { in: ['ACTIVE', 'UPCOMING'] },
               },
-              data: { status: 'CANCELLED' },
+              select: {
+                id: true,
+                memberId: true,
+                membershipPlanId: true,
+                startDate: true,
+                expiryDate: true,
+              },
             });
+            if (activePeriodsToCancel.length > 0) {
+              await tx.membershipHistory.updateMany({
+                where: {
+                  id: { in: activePeriodsToCancel.map((p) => p.id) },
+                },
+                data: { status: 'CANCELLED' },
+              });
+              // Clear any member snapshot still pointing at a period cancelled by this reissue
+              // so subsequent scheduling (or a product-only reissue) cannot keep a phantom expiry.
+              const cancelledByMember = new Map<
+                string,
+                typeof activePeriodsToCancel
+              >();
+              for (const p of activePeriodsToCancel) {
+                const list = cancelledByMember.get(p.memberId) ?? [];
+                list.push(p);
+                cancelledByMember.set(p.memberId, list);
+              }
+              for (const [mId, cancelledRows] of cancelledByMember.entries()) {
+                const mSnap = await tx.member.findUnique({
+                  where: { id: mId },
+                  select: {
+                    id: true,
+                    status: true,
+                    membershipPlanId: true,
+                    membershipStartDate: true,
+                    membershipExpiryDate: true,
+                  },
+                });
+                if (!mSnap) continue;
+                const matchedCancelled = cancelledRows.some(
+                  (c) =>
+                    mSnap.membershipPlanId === c.membershipPlanId &&
+                    ymdOf(mSnap.membershipStartDate) === ymdOf(c.startDate) &&
+                    ymdOf(mSnap.membershipExpiryDate) === ymdOf(c.expiryDate),
+                );
+                if (matchedCancelled) {
+                  await tx.member.update({
+                    where: { id: mId },
+                    data: {
+                      membershipPlanId: null,
+                      membershipPlanName: null,
+                      membershipStartDate: null,
+                      membershipExpiryDate: null,
+                      ...(mSnap.status === 'EXPIRED' ? { status: 'ACTIVE' } : {}),
+                    },
+                  });
+                }
+              }
+            }
+            if (
+              originalReceipt.memberId &&
+              originalReceipt.memberId !== linkedMember?.id
+            ) {
+              await syncMemberMembershipState(
+                tx,
+                originalReceipt.memberId,
+                todayYmd,
+              );
+            }
           }
 
-          // Taken last, so the counter row stays locked for as short a time as possible.
-          // A rollback also rolls the counter back: numbering stays gapless.
-          const issuedAt = new Date();
-          const todayYmd = istDate(issuedAt);
-
-          await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
+          if (linkedMember) {
+            await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
+          }
 
           // Build sequential membership units ONLY from FIXED plans explicitly purchased on this receipt.
-          // Personal Training (VARIABLE) duration is informational only and never enters the queue.
+          // Personal Training duration is informational only and never enters the queue.
           const fixedUnits: Array<{
             durationValue: number;
             durationUnit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS';
@@ -337,6 +439,10 @@ export class ReceiptsService {
           let hasVariablePlan = false;
           for (let idx = 0; idx < lines.length; idx++) {
             const line = lines[idx];
+            if (line.isPersonalTrainingLine) {
+              hasVariablePlan = true;
+              continue;
+            }
             const plan = line.item.membershipPlan;
             if (!plan) continue;
             if (plan.pricingType === 'FIXED') {
@@ -362,7 +468,7 @@ export class ReceiptsService {
           let scheduledPeriods: ReturnType<
             typeof buildSequentialSchedule<(typeof fixedUnits)[number]>
           > = [];
-          if (fixedUnits.length > 0) {
+          if (fixedUnits.length > 0 && linkedMember) {
             // Sequential within tx so one pg.Client never executes overlapping queries.
             const memberDates = await tx.member.findUnique({
               where: { id: linkedMember.id },
@@ -387,22 +493,31 @@ export class ReceiptsService {
             );
           }
 
-          const effectivePlan = linkedPlan ?? scheduledPeriods[0]?.plan.plan ?? null;
-          const membershipStart = scheduledPeriods.length
-            ? new Date(scheduledPeriods[0].startYmd)
-            : dto.membershipStart
-              ? new Date(dto.membershipStart)
-              : null;
-          const membershipEnd = scheduledPeriods.length
-            ? new Date(scheduledPeriods[scheduledPeriods.length - 1].expiryYmd)
-            : dto.membershipEnd
-              ? new Date(dto.membershipEnd)
-              : null;
+          const effectivePlan = isPtOnly
+            ? null
+            : (linkedPlan ?? scheduledPeriods[0]?.plan.plan ?? null);
+          const membershipStart = isPtOnly
+            ? null
+            : scheduledPeriods.length
+              ? new Date(scheduledPeriods[0].startYmd)
+              : dto.membershipStart
+                ? new Date(dto.membershipStart)
+                : null;
+          const membershipEnd = isPtOnly
+            ? null
+            : scheduledPeriods.length
+              ? new Date(scheduledPeriods[scheduledPeriods.length - 1].expiryYmd)
+              : dto.membershipEnd
+                ? new Date(dto.membershipEnd)
+                : null;
           const hasMembership = Boolean(
-            effectivePlan || membershipStart || membershipEnd,
+            !isPtOnly && (effectivePlan || membershipStart || membershipEnd),
           );
-          const membershipType =
-            hasMembership || hasVariablePlan ? dto.membershipType : undefined;
+          const membershipType = isPtOnly
+            ? dto.membershipType?.trim() || 'Personal Training'
+            : hasMembership || hasVariablePlan
+              ? dto.membershipType
+              : undefined;
 
           const fy = financialYear(issuedAt);
           const [{ last_number }] = await tx.$queryRaw<
@@ -422,14 +537,16 @@ export class ReceiptsService {
               ),
               financialYear: fy,
               issuedAt,
-              memberId: linkedMember.id,
+              memberId: linkedMember?.id ?? null,
               membershipPlanId: effectivePlan?.id ?? null,
               paperWidthMm: settings.paperWidthMm ?? 100,
-              memberName: dto.memberName?.trim() || linkedMember.name,
-              memberCode: dto.memberCode,
+              memberName: linkedMember
+                ? dto.memberName?.trim() || linkedMember.name
+                : 'Walk-in Customer',
+              memberCode: linkedMember ? dto.memberCode : null,
               memberPhone: dto.memberPhone
                 ? normalizeInternationalPhone(dto.memberPhone)
-                : dto.memberPhone,
+                : dto.memberPhone ?? null,
               membershipType,
               membershipStart,
               membershipEnd,
@@ -532,7 +649,7 @@ export class ReceiptsService {
                     dto.notes?.trim() || `Receipt ${created.receiptNumber}`,
                 },
               });
-              if (!reissue && (created.membershipStart || created.membershipEnd)) {
+              if (created.membershipStart || created.membershipEnd) {
                 await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
               }
             }
@@ -566,7 +683,11 @@ export class ReceiptsService {
     } catch (e) {
       if (isPrismaError(e, 'P2002')) {
         // The same key committed in a concurrent request: answer with that receipt.
-        const concurrent = await this.findReplay(idempotencyKey, requestHash);
+        const concurrent = await this.findReplay(
+          idempotencyKey,
+          requestHash,
+          admin,
+        );
         if (concurrent) return concurrent;
         if (reissue)
           throw new ConflictException('This receipt has already been reissued');
@@ -966,12 +1087,19 @@ export class ReceiptsService {
     });
   }
 
-  private async findReplay(idempotencyKey: string, requestHash: string) {
+  private async findReplay(
+    idempotencyKey: string,
+    requestHash: string,
+    actor?: AuthenticatedAdmin,
+  ) {
     const existing = await this.prisma.receipt.findUnique({
       where: { idempotencyKey },
       include: DETAIL.include,
     });
     if (!existing) return null;
+    if (actor?.role === 'STAFF' && existing.createdByAdminId !== actor.id) {
+      throw new ForbiddenException('You can only access receipts you created.');
+    }
     if (existing.requestHash !== requestHash) {
       throw new UnprocessableEntityException(
         'Idempotency-Key has already been used for a different request',
@@ -1012,7 +1140,11 @@ export class ReceiptsService {
     return settings;
   }
 
-  private async loadLines(db: Db, lines: ReceiptLineDto[]) {
+  private async loadLines(
+    db: Db,
+    lines: ReceiptLineDto[],
+    settings: Pick<SettingsWithAssets, 'ptEnabled' | 'ptRatePerSession'>,
+  ) {
     const catalogueIds = lines.flatMap((l) =>
       l.catalogueItemId ? [l.catalogueItemId] : [],
     );
@@ -1037,7 +1169,17 @@ export class ReceiptsService {
       : [];
     const byId = new Map(found.map((item) => [item.id, item]));
     const seenNonFixedPlanIds = new Set<string>();
+    let seenIndependentPt = false;
     for (const line of lines) {
+      if (line.itemType === 'PERSONAL_TRAINING') {
+        if (seenIndependentPt) {
+          throw new BadRequestException(
+            'List Personal Training once per receipt.',
+          );
+        }
+        seenIndependentPt = true;
+        continue;
+      }
       if (!line.catalogueItemId) continue;
       const item = byId.get(line.catalogueItemId);
       // Allow repeating FIXED membership plans as separate receipt line items for sequential scheduling.
@@ -1050,6 +1192,68 @@ export class ReceiptsService {
       seenNonFixedPlanIds.add(line.catalogueItemId);
     }
     return lines.map((line) => {
+      if (line.itemType === 'PERSONAL_TRAINING') {
+        if (line.catalogueItemId !== undefined) {
+          throw new BadRequestException(
+            'Personal Training is independent and cannot reference a catalogue item.',
+          );
+        }
+        if (line.customName !== undefined) {
+          throw new BadRequestException(
+            'Personal Training description cannot be overridden.',
+          );
+        }
+        if (line.quantity !== 1) {
+          throw new BadRequestException('Personal Training quantity must be 1.');
+        }
+        if (line.unitPrice !== undefined) {
+          throw new BadRequestException(
+            'Personal Training rate is set by Admin and cannot be modified.',
+          );
+        }
+        if (!settings.ptEnabled) {
+          throw new BadRequestException(
+            'Personal Training is currently disabled.',
+          );
+        }
+        const ratePerSession = new Decimal(settings.ptRatePerSession);
+        if (ratePerSession.lte(0)) {
+          throw new BadRequestException(
+            'Personal Training rate is not configured.',
+          );
+        }
+        if (line.ptSections === undefined) {
+          throw new BadRequestException('Select number of sessions (1–100).');
+        }
+        if (line.ptDurationMonths === undefined) {
+          throw new BadRequestException('Select duration (1–12 months).');
+        }
+        const unitPrice = ratePerSession.mul(line.ptSections);
+        return {
+          itemType: 'PERSONAL_TRAINING' as const,
+          isPersonalTrainingLine: true,
+          item: {
+            id: null as string | null,
+            name: 'Personal Training',
+            sacCode: '999723' as string | null,
+            gstRate: new Decimal(0),
+            membershipPlan: null as null | {
+              id: string;
+              name: string;
+              planCode: string;
+              pricingType: string;
+              durationValue: number;
+              durationUnit: 'DAYS' | 'WEEKS' | 'MONTHS' | 'YEARS';
+              archivedAt: Date | null;
+            },
+          },
+          quantity: 1,
+          unitPrice,
+          ptSections: line.ptSections,
+          ptDurationMonths: line.ptDurationMonths,
+          ptRatePerSection: ratePerSession,
+        };
+      }
       if (!line.catalogueItemId) {
         const customName = line.customName?.trim();
         if (!customName) {
@@ -1071,6 +1275,8 @@ export class ReceiptsService {
           throw new BadRequestException('Item amount must be greater than 0.');
         }
         return {
+          itemType: undefined as 'PERSONAL_TRAINING' | undefined,
+          isPersonalTrainingLine: false,
           item: {
             id: null as string | null,
             name: customName,
@@ -1123,7 +1329,12 @@ export class ReceiptsService {
               : `Rate for "${item.name}" is set by Admin and cannot be modified.`,
           );
         }
-        const ratePerSection = new Decimal(item.price);
+        if (!settings.ptEnabled) {
+          throw new BadRequestException(
+            'Personal Training is currently disabled.',
+          );
+        }
+        const ratePerSection = new Decimal(settings.ptRatePerSession);
         if (ratePerSection.lte(0)) {
           throw new BadRequestException(
             isPersonalTraining
@@ -1132,13 +1343,15 @@ export class ReceiptsService {
           );
         }
         if (line.ptSections === undefined) {
-          throw new BadRequestException('Select number of sections.');
+          throw new BadRequestException('Select number of sessions (1–100).');
         }
         if (line.ptDurationMonths === undefined) {
           throw new BadRequestException('Select duration (1–12 months).');
         }
         const unitPrice = ratePerSection.mul(line.ptSections);
         return {
+          itemType: 'PERSONAL_TRAINING' as const,
+          isPersonalTrainingLine: true,
           item,
           quantity: 1,
           unitPrice,
@@ -1164,6 +1377,8 @@ export class ReceiptsService {
         );
       }
       return {
+        itemType: undefined as 'PERSONAL_TRAINING' | undefined,
+        isPersonalTrainingLine: false,
         item: {
           id: item.id as string | null,
           name: item.name,
@@ -1296,12 +1511,16 @@ export class ReceiptsService {
     { originalId, reason }: { originalId: string; reason: string },
     actor?: AuthenticatedAdmin,
   ) {
-    const original = await tx.receipt.findUnique({
-      where: { id: originalId },
-      select: { id: true, createdByAdminId: true },
-    });
+    // Lock the original receipt row so concurrent hard deletes/voids serialize cleanly.
+    const [original] = await tx.$queryRaw<
+      { id: string; created_by_admin_id: string | null; member_id: string | null }[]
+    >`
+      SELECT "id", "created_by_admin_id", "member_id"
+      FROM ${RECEIPTS}
+      WHERE "id" = ${originalId}::uuid
+      FOR UPDATE`;
     if (!original) throw new NotFoundException('Receipt to reissue not found');
-    if (actor?.role === 'STAFF' && original.createdByAdminId !== actor.id) {
+    if (actor?.role === 'STAFF' && original.created_by_admin_id !== actor.id) {
       throw new ForbiddenException('You can only reissue receipts you created.');
     }
     // Already void (voided earlier, or by a concurrent reissue) is fine: the unique
@@ -1314,5 +1533,9 @@ export class ReceiptsService {
         voidReason: `Reissued: ${reason}`.slice(0, 300),
       },
     });
+    return {
+      id: original.id,
+      memberId: original.member_id,
+    };
   }
 }

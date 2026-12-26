@@ -196,6 +196,8 @@ model GymSettings {
   memberIdDigits       Int              @default(4) @map("member_id_digits")
   memberIdStartNumber  Int              @default(1) @map("member_id_start_number")
   memberIdYearMode     MemberIdYearMode @default(NONE) @map("member_id_year_mode")
+  ptEnabled            Boolean          @default(false) @map("pt_enabled")
+  ptRatePerSession     Decimal          @default(0) @map("pt_rate_per_session") @db.Decimal(12, 2)
   updatedAt            DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@map("gym_settings")

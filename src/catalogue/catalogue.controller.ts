@@ -206,12 +206,23 @@ export class CatalogueController {
           const updated = await tx.catalogueItem.update({
             where: { id },
             data: dto,
-            include: { membershipPlan: { select: { id: true, archivedAt: true } } },
+            include: {
+              membershipPlan: {
+                select: { id: true, archivedAt: true, pricingType: true },
+              },
+            },
           });
           if (updated.membershipPlan) {
             if (updated.membershipPlan.archivedAt && dto.active === true) {
               throw new ConflictException(
                 'Restore the archived membership plan instead of activating its catalogue item directly',
+              );
+            }
+            if (dto.price !== undefined && Number(dto.price) <= 0) {
+              throw new BadRequestException(
+                updated.membershipPlan.pricingType === 'VARIABLE'
+                  ? 'Price per section must be greater than 0'
+                  : 'Fixed plans require a price above 0',
               );
             }
             await tx.membershipPlan.update({

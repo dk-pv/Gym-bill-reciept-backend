@@ -330,7 +330,7 @@ describe('receipt PDF layout', () => {
     expect(hiddenLines).toContain('TOTAL');
   });
 
-  it('prints Personal Training section, duration, rate, and total breakdown cleanly', () => {
+  it('prints Personal Training session, duration, rate, and total breakdown cleanly', () => {
     const pages = layoutReceipt(
       receipt({
         items: [
@@ -351,10 +351,45 @@ describe('receipt PDF layout', () => {
     expectClean(pages);
     const lines = texts(pages[0]).map((t) => t.text);
     expect(lines).toContain('PERSONAL TRAINING');
-    expect(lines).toContain('Sections: 10');
+    expect(lines).toContain('Sessions: 10');
     expect(lines).toContain('Duration: 2 Months');
-    expect(lines).toContain('Rate per Section: ₹650');
+    expect(lines).toContain('Rate per Session: ₹650');
     expect(lines).toContain('Total: ₹6,500');
+  });
+
+  it('prints Walk-in Customer without member ID or membership expiry for PT-only receipts', () => {
+    const pages = layoutReceipt(
+      receipt({
+        memberName: 'Walk-in Customer',
+        memberCode: null,
+        membershipType: 'Personal Training',
+        membershipEnd: null,
+        items: [
+          {
+            ...item(1, 'Personal Training', '1500', 1),
+            ptSections: 5,
+            ptDurationMonths: 3,
+            ptRatePerSection: D('300'),
+          },
+        ],
+        subtotal: D('1500'),
+        taxableAmount: D('1500'),
+        total: D('1500'),
+        amountReceived: D('1500'),
+        changeDue: D('0'),
+      }),
+      'thermal',
+    );
+    expect(pages).toHaveLength(1);
+    expectClean(pages);
+    const lines = texts(pages[0]).map((t) => t.text);
+    expect(lines).toContain('Customer: Walk-in Customer');
+    expect(lines.some((l) => l.startsWith('MEMBER ID:'))).toBe(false);
+    expect(lines.some((l) => l.includes('MEMBERSHIP VALID THRU'))).toBe(false);
+    expect(lines).toContain('Sessions: 5');
+    expect(lines).toContain('Duration: 3 Months');
+    expect(lines).toContain('Rate per Session: ₹300');
+    expect(lines).toContain('Total: ₹1,500');
   });
 
   it('defaults omitted paper width to 100 mm and lays out 80 mm, 100 mm, and 120 mm cleanly', async () => {

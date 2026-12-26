@@ -1,3 +1,4 @@
+import { addDurationYmd } from '../receipts/numbering.js';
 import {
   buildSequentialSchedule,
   classifyPeriodStatus,
@@ -122,5 +123,31 @@ describe('membership scheduling', () => {
     expect(errCalls).toBe(1);
     await syncAllMemberMemberships(flakyDb, '2027-01-01');
     expect(errCalls).toBe(5);
+  });
+
+  it('handles month-end, year-end, and leap-year boundaries consistently', () => {
+    expect(addDurationYmd('2024-01-31', 1, 'MONTHS')).toBe('2024-02-29');
+    expect(addDurationYmd('2025-01-31', 1, 'MONTHS')).toBe('2025-02-28');
+    expect(addDurationYmd('2024-02-29', 1, 'YEARS')).toBe('2025-02-28');
+    expect(addDurationYmd('2024-02-29', 4, 'YEARS')).toBe('2028-02-29');
+    expect(addDurationYmd('2024-02-28', 1, 'DAYS')).toBe('2024-02-29');
+    expect(addDurationYmd('2025-02-28', 1, 'DAYS')).toBe('2025-03-01');
+    expect(addDurationYmd('2026-12-31', 1, 'DAYS')).toBe('2027-01-01');
+    expect(addDurationYmd('2026-12-28', 1, 'WEEKS')).toBe('2027-01-04');
+    expect(addDurationYmd('2026-12-31', 1, 'MONTHS')).toBe('2027-01-31');
+    expect(addDurationYmd('2026-12-31', 2, 'MONTHS')).toBe('2027-02-28');
+
+    const monthly = { durationValue: 1, durationUnit: 'MONTHS' as const };
+    expect(
+      buildSequentialSchedule(
+        '2024-01-31',
+        [monthly, monthly, monthly],
+        '2024-01-31',
+      ).map((p) => [p.startYmd, p.expiryYmd, p.status]),
+    ).toEqual([
+      ['2024-01-31', '2024-02-29', 'ACTIVE'],
+      ['2024-02-29', '2024-03-29', 'UPCOMING'],
+      ['2024-03-29', '2024-04-29', 'UPCOMING'],
+    ]);
   });
 });

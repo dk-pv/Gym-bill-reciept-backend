@@ -141,6 +141,13 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     const archivedCat = await prisma.catalogueItem.findUniqueOrThrow({ where: { id: catId } });
     expect(archivedCat.active).toBe(false);
 
+    // Linked plan price cannot be zeroed via PATCH /catalogue/:id (bypasses PlansService check).
+    await admin
+      .patch(`/api/v1/catalogue/${catId}`)
+      .set(CSRF)
+      .send({ price: '0' })
+      .expect(400);
+
     await admin.post(`/api/v1/plans/${planId}/restore`).set(CSRF).expect(200);
     const restoredCat = await prisma.catalogueItem.findUniqueOrThrow({ where: { id: catId } });
     expect(restoredCat.active).toBe(true);
@@ -358,11 +365,11 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       })
       .expect(400);
 
-    // Admin configures PT price per section = ₹650
+    // Admin enables independent PT and sets price per session = ₹650
     await admin
-      .patch(`/api/v1/plans/${pt.id}`)
+      .put('/api/v1/settings/personal-training')
       .set(CSRF)
-      .send({ price: '650', active: true })
+      .send({ ptEnabled: true, ptRatePerSession: '650' })
       .expect(200);
 
     try {
@@ -595,9 +602,9 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         .send({ price: '4500' })
         .expect(200);
       await admin
-        .patch(`/api/v1/plans/${pt.id}`)
+        .put('/api/v1/settings/personal-training')
         .set(CSRF)
-        .send({ price: '800' })
+        .send({ ptEnabled: true, ptRatePerSession: '800' })
         .expect(200);
 
       const oldReceipt = await admin
@@ -639,13 +646,9 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         .set(CSRF)
         .send({ price: '4000' })
         .expect(200);
-      await prisma.catalogueItem.update({
-        where: { id: pt.catalogueItemId },
-        data: { price: pt.price },
-      });
-      await prisma.membershipPlan.update({
-        where: { id: pt.id },
-        data: { price: pt.price },
+      await prisma.gymSettings.update({
+        where: { id: 1 },
+        data: { ptEnabled: false, ptRatePerSession: 0 },
       });
     }
   });
@@ -889,14 +892,19 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
     expect(productNames).not.toContain('Personal Training');
     expect(productNames).not.toContain('Monthly');
 
-    // Admin configures PT price per section = ₹650 for section-based billing tests.
+    // Admin enables independent PT with price per session = ₹650.
     await admin
-      .patch(`/api/v1/plans/${pt.id}`)
+      .put('/api/v1/settings/personal-training')
       .set(CSRF)
-      .send({ price: '650', active: true })
+      .send({ ptEnabled: true, ptRatePerSession: '650' })
       .expect(200);
 
     // Staff cannot configure or modify the PT rate.
+    await staff
+      .put('/api/v1/settings/personal-training')
+      .set(CSRF)
+      .send({ ptEnabled: true, ptRatePerSession: '100' })
+      .expect(403);
     await staff
       .patch(`/api/v1/plans/${pt.id}`)
       .set(CSRF)

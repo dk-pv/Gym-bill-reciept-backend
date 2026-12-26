@@ -331,15 +331,46 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
     const rStaff2 = await issueFor(staff2, 'Priya Customer');
     expect(rStaff2.body.createdByAdminId).toBe(s2Res.body.id);
 
+    // Cross-staff Idempotency-Key replay must be rejected with 403 (never leak another user's receipt).
+    const sharedKey = key();
+    const sharedQ = await staff1
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: productId, quantity: 1 }] })
+      .expect(200);
+    const sharedPayload = {
+      memberId: testMemberId,
+      memberName: 'Idem Isolation Customer',
+      items: [{ catalogueItemId: productId, quantity: 1 }],
+      paymentMethod: 'CASH',
+      quoteHash: sharedQ.body.quoteHash,
+    };
+    await staff1
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', sharedKey)
+      .send(sharedPayload)
+      .expect(201);
+    await staff2
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', sharedKey)
+      .send(sharedPayload)
+      .expect(403);
+
     // Staff1 sees ONLY own receipt in list & staff dashboard; blocked from Staff2/Admin receipt.
     const s1List = await staff1.get('/api/v1/receipts').expect(200);
-    expect(s1List.body.data.map((r: { id: string }) => r.id)).toEqual([rStaff1.body.id]);
+    expect(s1List.body.data.map((r: { id: string }) => r.id)).toEqual(
+      expect.arrayContaining([rStaff1.body.id]),
+    );
+    expect(s1List.body.data).toHaveLength(2);
 
     const s1Dash = await staff1.get('/api/v1/staff/dashboard').expect(200);
-    expect(s1Dash.body.today.receiptCount).toBe(1);
-    expect(s1Dash.body.recentReceipts.map((r: { id: string }) => r.id)).toEqual([
-      rStaff1.body.id,
-    ]);
+    expect(s1Dash.body.today.receiptCount).toBe(2);
+    expect(s1Dash.body.recentReceipts.map((r: { id: string }) => r.id)).toEqual(
+      expect.arrayContaining([rStaff1.body.id]),
+    );
+    expect(s1Dash.body.recentReceipts).toHaveLength(2);
 
     await staff1.get(`/api/v1/receipts/${rStaff2.body.id}`).expect(403);
     await staff1.get(`/api/v1/receipts/${rStaff2.body.id}/pdf`).expect(403);
@@ -433,8 +464,8 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
     );
 
     const detail = await admin.get(`/api/v1/admin/staff/${s1Res.body.id}`).expect(200);
-    expect(detail.body.receiptCount).toBe(2);
-    expect(detail.body.receipts).toHaveLength(2);
+    expect(detail.body.receiptCount).toBe(3);
+    expect(detail.body.receipts).toHaveLength(3);
     expect(detail.body.activity.length).toBeGreaterThanOrEqual(3);
 
     // 8. Admin cannot escalate staff via PATCH.

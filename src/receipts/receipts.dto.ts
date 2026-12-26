@@ -37,7 +37,11 @@ const MONEY_MESSAGE = {
 };
 
 export class ReceiptLineDto {
-  /** Omit only when adding a manual custom receipt item (requires customName + unitPrice). */
+  /** Set to "PERSONAL_TRAINING" for the independent Personal Training service. */
+  @IsOptional()
+  @IsIn(['PERSONAL_TRAINING'])
+  itemType?: 'PERSONAL_TRAINING';
+  /** Omit when adding Personal Training or a manual custom receipt item. */
   @IsOptional() @IsUUID() catalogueItemId?: string;
   /** Manual custom item description (only valid when catalogueItemId is omitted). */
   @IsOptional()
@@ -52,7 +56,7 @@ export class ReceiptLineDto {
   @IsInt() @Min(1) @Max(1000) quantity: number;
   /** Rejected on server for catalogue items; required (> 0) for manual custom items. */
   @IsOptional()
-  @Matches(/^\d+(\.\d{1,2})?$/, {
+  @Matches(MONEY_PATTERN, {
     message: 'unitPrice must be an amount like "3500" or "3500.00"',
   })
   unitPrice?: string;
@@ -72,8 +76,13 @@ export class ReceiptLineDto {
 
 /** Fixed prices and totals are always computed on the server from database records. */
 export class CreateReceiptDto {
+  /** Required for membership and product receipts; optional only for PT-only walk-in receipts. */
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    value === '' || value === null ? undefined : value,
+  )
   @IsUUID('all', { message: 'Please select a member before creating a receipt.' })
-  memberId: string;
+  memberId?: string;
   @IsOptional() @IsUUID() membershipPlanId?: string;
   @IsOptional()
   @Transform(({ value }: { value: unknown }) =>

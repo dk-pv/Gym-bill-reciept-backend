@@ -13,7 +13,7 @@ import {
   MIGRATIONS,
   PrismaService,
 } from '../src/database/prisma.service.js';
-import { adminClient, binary, createApp, CSRF, key, png } from './helpers.js';
+import { adminClient, binary, createApp, CSRF, key, png, staffClient } from './helpers.js';
 
 type Agent = TestAgent;
 
@@ -675,9 +675,9 @@ describe('Billing (e2e)', () => {
         items: [{ catalogueItemId: towel.id, quantity: 2 }],
         paymentMethod: 'CASH',
       }).expect(400);
-      expect(refused.body.message).toEqual([
+      expect(String(refused.body.message)).toBe(
         'Please select a member before creating a receipt.',
-      ]);
+      );
       const saved = await issue({
         memberId: defaultMember.id,
         items: [{ catalogueItemId: towel.id, quantity: 2 }],
@@ -703,6 +703,11 @@ describe('Billing (e2e)', () => {
       await issue({
         memberId: defaultMember.id,
         items: [{ customName: 'Locker Fee', unitPrice: '0', quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      await issue({
+        memberId: defaultMember.id,
+        items: [{ customName: 'Huge Digits', unitPrice: '999999999999', quantity: 1 }],
         paymentMethod: 'CASH',
       }).expect(400);
       await issue({
@@ -1109,6 +1114,172 @@ describe('Billing (e2e)', () => {
       expect(keptReplacement?.reissuedFromId).toBeNull();
       expect(keptReplacement?.items.length).toBe(replacement.items.length);
     });
+
+    it('clears stale member snapshots on product-only or cross-member reissue and serializes reissue vs hard delete', async () => {
+      const plansRes = await agent.get('/api/v1/plans').expect(200);
+      const monthlyPlan = (
+        plansRes.body as Array<{
+          id: string;
+          planCode: string;
+          catalogueItemId: string;
+        }>
+      ).find((p) => p.planCode === 'MONTHLY')!;
+      const today = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+      }).format(new Date());
+
+      const memberA = (
+        await agent
+          .post('/api/v1/members')
+          .set(CSRF)
+          .send({
+            memberCode: 'REIS-A-01',
+            name: 'Reissue Member A',
+            mobile: '+91 9844400001',
+          })
+          .expect(201)
+      ).body as { id: string; memberCode: string; name: string };
+      const memberB = (
+        await agent
+          .post('/api/v1/members')
+          .set(CSRF)
+          .send({
+            memberCode: 'REIS-B-01',
+            name: 'Reissue Member B',
+            mobile: '+91 9844400002',
+          })
+          .expect(201)
+      ).body as { id: string; memberCode: string; name: string };
+
+      // 1. Member A buys a linked Monthly plan; then reissue as product-only.
+      const planReceipt = (
+        await issue({
+          memberId: memberA.id,
+          memberCode: memberA.memberCode,
+          memberName: memberA.name,
+          items: [{ catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 }],
+          paymentMethod: 'CASH',
+        }).expect(201)
+      ).body as { id: string; receiptNumber: string };
+
+      const beforeReissueA = await prisma.member.findUniqueOrThrow({
+        where: { id: memberA.id },
+      });
+      expect(beforeReissueA.membershipPlanId).toBe(monthlyPlan.id);
+      expect(beforeReissueA.membershipExpiryDate).not.toBeNull();
+
+      const productReissue = (
+        await reissue(planReceipt.id, {
+          memberId: memberA.id,
+          memberCode: memberA.memberCode,
+          memberName: memberA.name,
+          items: [{ catalogueItemId: towel.id, quantity: 1 }],
+          paymentMethod: 'CASH',
+          reason: 'Bought towel only',
+        }).expect(201)
+      ).body as { id: string; total: string };
+
+      const afterProductReissueA = await prisma.member.findUniqueOrThrow({
+        where: { id: memberA.id },
+      });
+      expect(afterProductReissueA.membershipPlanId).toBeNull();
+      expect(afterProductReissueA.membershipStartDate).toBeNull();
+      expect(afterProductReissueA.membershipExpiryDate).toBeNull();
+      const origHist = await prisma.membershipHistory.findMany({
+        where: { receiptId: planReceipt.id },
+      });
+      expect(origHist).toHaveLength(1);
+      expect(origHist[0].status).toBe('CANCELLED');
+
+      // Replacement receipt PDF carries fresh product-only data (and replaces original number).
+      const replacementPdf = await pdf(productReissue.id, 'thermal');
+      expect((replacementPdf.body as Buffer).subarray(0, 5).toString()).toBe(
+        '%PDF-',
+      );
+
+      // 2. Subsequent Monthly purchase starts TODAY (no phantom extra month from cancelled period).
+      const freshPlanReceipt = (
+        await issue({
+          memberId: memberA.id,
+          memberCode: memberA.memberCode,
+          memberName: memberA.name,
+          items: [{ catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 }],
+          paymentMethod: 'CASH',
+        }).expect(201)
+      ).body as { id: string; membershipStart: string };
+      expect(freshPlanReceipt.membershipStart.slice(0, 10)).toBe(today);
+
+      // 3. Reissue from Member A to Member B cancels Member A's period and activates Member B.
+      const moved = (
+        await reissue(freshPlanReceipt.id, {
+          memberId: memberB.id,
+          memberCode: memberB.memberCode,
+          memberName: memberB.name,
+          items: [{ catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 }],
+          paymentMethod: 'CASH',
+          reason: 'Wrong member selected',
+        }).expect(201)
+      ).body as { id: string; memberId: string };
+      expect(moved.memberId).toBe(memberB.id);
+
+      const postMoveA = await prisma.member.findUniqueOrThrow({
+        where: { id: memberA.id },
+      });
+      const postMoveB = await prisma.member.findUniqueOrThrow({
+        where: { id: memberB.id },
+      });
+      expect(postMoveA.membershipPlanId).toBeNull();
+      expect(postMoveA.membershipExpiryDate).toBeNull();
+      expect(postMoveB.membershipPlanId).toBe(monthlyPlan.id);
+      expect(postMoveB.membershipStartDate?.toISOString().slice(0, 10)).toBe(
+        today,
+      );
+
+      // 4. Concurrent reissue vs hardDelete must never fail with 500 or 400 (P2003).
+      const raceOrig = (
+        await issue({
+          memberId: memberB.id,
+          memberCode: memberB.memberCode,
+          memberName: memberB.name,
+          items: [{ catalogueItemId: towel.id, quantity: 1 }],
+          paymentMethod: 'CASH',
+        }).expect(201)
+      ).body as { id: string };
+      const reissueHash = await quoteHashFor({
+        items: [{ catalogueItemId: towel.id, quantity: 1 }],
+      });
+      const [reisRes, delRes] = await Promise.all([
+        agent
+          .post(`/api/v1/receipts/${raceOrig.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            memberId: memberB.id,
+            memberCode: memberB.memberCode,
+            memberName: memberB.name,
+            items: [{ catalogueItemId: towel.id, quantity: 1 }],
+            paymentMethod: 'CASH',
+            quoteHash: reissueHash,
+            reason: 'Race reissue',
+          }),
+        agent
+          .delete(`/api/v1/receipts/${raceOrig.id}`)
+          .set(CSRF)
+          .send({ reason: 'Race delete' }),
+      ]);
+      expect(delRes.status).toBe(200);
+      expect([201, 404]).toContain(reisRes.status);
+      if (reisRes.status === 201) {
+        const survived = await prisma.receipt.findUnique({
+          where: { id: reisRes.body.id as string },
+        });
+        expect(survived).not.toBeNull();
+        expect(survived?.reissuedFromId).toBeNull();
+      }
+      expect(
+        await prisma.receipt.findUnique({ where: { id: raceOrig.id } }),
+      ).toBeNull();
+    });
   });
 
   describe('logo', () => {
@@ -1442,12 +1613,350 @@ describe('Billing (e2e)', () => {
             .expect(200);
           expect((res.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
         }
-        await pdfAgent
+      await pdfAgent
           .get(`/api/v1/receipts/${saved.id}/pdf?format=thermal`)
           .expect(429);
       } finally {
         await pdfApp.close();
       }
+    });
+  });
+
+  describe('independent Personal Training & walk-in PT-only receipts', () => {
+    const ptItem = (
+      ptSections: number,
+      ptDurationMonths: number,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      itemType: 'PERSONAL_TRAINING',
+      quantity: 1,
+      ptSections,
+      ptDurationMonths,
+      ...extra,
+    });
+
+    it('supports dedicated admin PT config, walk-in PT-only receipts, validation, rate history, reissue, hard delete, and RBAC', async () => {
+      const staff = await staffClient(app, 'ptstaff', 'PtStaffPass123!', 'PT Staff');
+      const otherStaff = await staffClient(
+        app,
+        'ptotherstaff',
+        'PtOtherPass123!',
+        'PT Other Staff',
+      );
+      const beforeMembers = await prisma.member.count();
+      const beforeHistory = await prisma.membershipHistory.count();
+
+      // 1. PT starts disabled -> rejected on quote and create; staff cannot enable or edit rate.
+      await agent
+        .put('/api/v1/settings/personal-training')
+        .set(CSRF)
+        .send({ ptEnabled: true })
+        .expect(400);
+      await agent
+        .put('/api/v1/settings/personal-training')
+        .set(CSRF)
+        .send({ ptEnabled: false })
+        .expect(200);
+      await staff
+        .put('/api/v1/settings/personal-training')
+        .set(CSRF)
+        .send({ ptEnabled: true, ptRatePerSession: '300' })
+        .expect(403);
+      await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(5, 3)] })
+        .expect(400);
+
+      // 2. Admin enables PT with ₹300/session (independent of any membership plan row).
+      const cfg = await agent
+        .put('/api/v1/settings/personal-training')
+        .set(CSRF)
+        .send({ ptEnabled: true, ptRatePerSession: '300' })
+        .expect(200);
+      expect(cfg.body.ptEnabled).toBe(true);
+      expect(Number(cfg.body.ptRatePerSession)).toBe(300);
+
+      const settingsRead = await staff.get('/api/v1/settings').expect(200);
+      expect(settingsRead.body.ptEnabled).toBe(true);
+      expect(Number(settingsRead.body.ptRatePerSession)).toBe(300);
+
+      // Updating unrelated business details preserves PT settings.
+      await putSettings({ businessName: 'Test Gym' }).expect(200);
+      const afterBizPut = await agent.get('/api/v1/settings/personal-training').expect(200);
+      expect(afterBizPut.body.ptEnabled).toBe(true);
+      expect(Number(afterBizPut.body.ptRatePerSession)).toBe(300);
+
+      // 3. Invalid sessions, durations, quantity, duplicates, and client price overrides rejected.
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(0, 1)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(101, 1)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(5, 0)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(5, 13)] }).expect(400);
+      await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(5, 3, { unitPrice: '10' })] })
+        .expect(400);
+      await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(5, 3, { quantity: 2 })] })
+        .expect(400);
+      await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(5, 3), ptItem(2, 1)] })
+        .expect(400);
+
+      // 4. Same sessions with different durations (1, 3, 5, 12 months) produce identical totals.
+      const quotesByMonth = await Promise.all(
+        [1, 3, 5, 12].map((months) =>
+          agent
+            .post('/api/v1/receipts/quote')
+            .set(CSRF)
+            .send({ items: [ptItem(5, months)] })
+            .expect(200),
+        ),
+      );
+      expect(quotesByMonth.map((r) => Number(r.body.total))).toEqual([
+        1500, 1500, 1500, 1500,
+      ]);
+      expect(new Set(quotesByMonth.map((r) => r.body.quoteHash)).size).toBe(4);
+
+      // Boundary sessions: 1 session and 100 sessions.
+      const q1 = await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(1, 1)] })
+        .expect(200);
+      expect(Number(q1.body.total)).toBe(300);
+      const q100 = await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(100, 12)] })
+        .expect(200);
+      expect(Number(q100.body.total)).toBe(30000);
+
+      // 5. PT-only receipt without member (walk-in) succeeds for Staff & Admin.
+      const staffPtRes = await staff
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          items: [ptItem(5, 3)],
+          paymentMethod: 'CASH',
+          quoteHash: quotesByMonth[1].body.quoteHash,
+        })
+        .expect(201);
+      expect(staffPtRes.body).toMatchObject({
+        memberId: null,
+        memberName: 'Walk-in Customer',
+        memberCode: null,
+        membershipPlanId: null,
+        membershipStart: null,
+        membershipEnd: null,
+        membershipType: 'Personal Training',
+        total: '1500',
+      });
+      expect(staffPtRes.body.items[0]).toMatchObject({
+        catalogueItemId: null,
+        name: 'Personal Training',
+        ptSections: 5,
+        ptDurationMonths: 3,
+        ptRatePerSection: '300',
+        unitPrice: '1500',
+        amount: '1500',
+      });
+      expect(await prisma.member.count()).toBe(beforeMembers);
+      expect(await prisma.membershipHistory.count()).toBe(beforeHistory);
+
+      // PT-only with 1 session (1 month) and 100 sessions (12 months) without member.
+      const pt1 = await issue({
+        items: [ptItem(1, 1)],
+        paymentMethod: 'CASH',
+      }).expect(201);
+      expect(Number(pt1.body.total)).toBe(300);
+      const pt100 = await issue({
+        items: [ptItem(100, 12)],
+        paymentMethod: 'CASH',
+      }).expect(201);
+      expect(Number(pt100.body.total)).toBe(30000);
+
+      // PDF export works for walk-in PT-only receipt.
+      const ptPdf = await pdf(staffPtRes.body.id, 'thermal');
+      expect((ptPdf.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+      // 6. Membership-only, product-only, and PT+product WITHOUT member remain rejected (400).
+      await issue({
+        items: [{ catalogueItemId: monthly.id, quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      await issue({
+        items: [{ catalogueItemId: towel.id, quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+      await issue({
+        items: [ptItem(5, 3), { catalogueItemId: towel.id, quantity: 1 }],
+        paymentMethod: 'CASH',
+      }).expect(400);
+
+      // 7. Staff ownership & admin dashboard/history compatibility on PT-only walk-in receipt.
+      await otherStaff.get(`/api/v1/receipts/${staffPtRes.body.id}`).expect(403);
+      await otherStaff
+        .delete(`/api/v1/receipts/${staffPtRes.body.id}`)
+        .set(CSRF)
+        .send({ reason: 'Not allowed' })
+        .expect(403);
+      await staff
+        .delete(`/api/v1/receipts/${staffPtRes.body.id}`)
+        .set(CSRF)
+        .send({ reason: 'Staff cannot delete' })
+        .expect(403);
+
+      const staffHist = await staff.get('/api/v1/receipts').expect(200);
+      expect(staffHist.body.data.map((r: { id: string }) => r.id)).toContain(
+        staffPtRes.body.id,
+      );
+      const staffDash = await staff.get('/api/v1/staff/dashboard').expect(200);
+      expect(staffDash.body.today.receiptCount).toBeGreaterThanOrEqual(1);
+      const adminHist = await agent
+        .get('/api/v1/admin/receipts')
+        .query({ q: 'Walk-in Customer' })
+        .expect(200);
+      expect(adminHist.body.data.map((r: { id: string }) => r.id)).toContain(
+        staffPtRes.body.id,
+      );
+
+      // Staff can reissue own PT-only walk-in receipt; other staff blocked.
+      const qReissue = await staff
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(6, 2)] })
+        .expect(200);
+      await otherStaff
+        .post(`/api/v1/receipts/${staffPtRes.body.id}/reissue`)
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          items: [ptItem(6, 2)],
+          paymentMethod: 'CASH',
+          quoteHash: qReissue.body.quoteHash,
+          reason: 'Cross staff attempt',
+        })
+        .expect(403);
+      const reissuedPt = await staff
+        .post(`/api/v1/receipts/${staffPtRes.body.id}/reissue`)
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          items: [ptItem(6, 2)],
+          paymentMethod: 'CASH',
+          quoteHash: qReissue.body.quoteHash,
+          reason: 'Changed to 6 sessions',
+        })
+        .expect(201);
+      expect(reissuedPt.body.memberId).toBeNull();
+      expect(reissuedPt.body.memberName).toBe('Walk-in Customer');
+      expect(Number(reissuedPt.body.total)).toBe(1800);
+      expect(await prisma.membershipHistory.count()).toBe(beforeHistory);
+
+      // 8. Admin changes PT rate (₹300 -> ₹450): new receipt uses ₹450, old keeps ₹300.
+      await agent
+        .put('/api/v1/settings/personal-training')
+        .set(CSRF)
+        .send({ ptEnabled: true, ptRatePerSession: '450' })
+        .expect(200);
+      const newRateReceipt = await issue({
+        items: [ptItem(5, 3)],
+        paymentMethod: 'CASH',
+      }).expect(201);
+      expect(Number(newRateReceipt.body.total)).toBe(2250);
+      expect(Number(newRateReceipt.body.items[0].ptRatePerSection)).toBe(450);
+
+      const oldPtAgain = await agent.get(`/api/v1/receipts/${pt1.body.id}`).expect(200);
+      expect(Number(oldPtAgain.body.total)).toBe(300);
+      expect(Number(oldPtAgain.body.items[0].ptRatePerSection)).toBe(300);
+
+      // 9. Membership + PT combined receipt (with member) keeps PT duration informational only.
+      const memberForCombo = (
+        await agent
+          .post('/api/v1/members')
+          .set(CSRF)
+          .send({
+            memberCode: 'PTCOMBO-01',
+            name: 'PT Combo Member',
+            mobile: '+91 9855500001',
+          })
+          .expect(201)
+      ).body as { id: string; memberCode: string; name: string };
+      const monthlyPlan = (
+        (await agent.get('/api/v1/plans').expect(200)).body as Array<{
+          id: string;
+          planCode: string;
+          catalogueItemId: string;
+        }>
+      ).find((p) => p.planCode === 'MONTHLY')!;
+      const combo = await issue({
+        memberId: memberForCombo.id,
+        memberCode: memberForCombo.memberCode,
+        memberName: memberForCombo.name,
+        items: [
+          { catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 },
+          ptItem(4, 12),
+        ],
+        paymentMethod: 'CASH',
+      }).expect(201);
+      expect(Number(combo.body.total)).toBe(4000 + 4 * 450);
+      const comboDays = Math.round(
+        (new Date(combo.body.membershipEnd).getTime() -
+          new Date(combo.body.membershipStart).getTime()) /
+          86_400_000,
+      );
+      expect(comboDays).toBeGreaterThanOrEqual(28);
+      expect(comboDays).toBeLessThanOrEqual(31);
+
+      // Reissuing membership+PT receipt as walk-in PT-only cancels original period & clears snapshot.
+      const convertedToWalkIn = await reissue(combo.body.id, {
+        items: [ptItem(4, 12)],
+        paymentMethod: 'CASH',
+        reason: 'Switched to walk-in PT only',
+      }).expect(201);
+      expect(convertedToWalkIn.body.memberId).toBeNull();
+      expect(convertedToWalkIn.body.memberName).toBe('Walk-in Customer');
+      const clearedMember = await prisma.member.findUniqueOrThrow({
+        where: { id: memberForCombo.id },
+      });
+      expect(clearedMember.membershipPlanId).toBeNull();
+      expect(clearedMember.membershipExpiryDate).toBeNull();
+
+      // 10. Admin hard-deletes a PT-only walk-in receipt safely with audit log.
+      const dashBeforeDel = (await agent.get('/api/v1/admin/dashboard').expect(200)).body
+        .totalReceipts as number;
+      await agent
+        .delete(`/api/v1/receipts/${newRateReceipt.body.id}`)
+        .set(CSRF)
+        .send({ reason: 'Walk-in PT duplicate' })
+        .expect(200);
+      const dashAfterDel = (await agent.get('/api/v1/admin/dashboard').expect(200)).body
+        .totalReceipts as number;
+      expect(dashAfterDel).toBe(dashBeforeDel - 1);
+      const delAudit = await prisma.auditLog.findMany({
+        where: { action: 'RECEIPT_DELETED', targetId: newRateReceipt.body.id },
+      });
+      expect(delAudit).toHaveLength(1);
+
+      // Audit log captured PT settings updates.
+      const ptAudit = await prisma.auditLog.findMany({
+        where: { action: 'PT_SETTINGS_UPDATED' },
+      });
+      expect(ptAudit.length).toBeGreaterThanOrEqual(2);
+
+      // Disable PT cleanly so sibling suites remain unaffected.
+      await agent
+        .put('/api/v1/settings/personal-training')
+        .set(CSRF)
+        .send({ ptEnabled: false })
+        .expect(200);
     });
   });
 });
