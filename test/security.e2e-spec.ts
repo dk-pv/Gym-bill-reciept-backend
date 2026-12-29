@@ -230,24 +230,92 @@ describe('Security without login (e2e)', () => {
     expect(res.headers['x-powered-by']).toBeUndefined();
   });
 
+  it('supports immediate re-login after logout and records both LOGOUT and LOGIN audit logs', async () => {
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = '1';
+    let freshApp: NestExpressApplication | undefined;
+    try {
+      freshApp = await createApp();
+      const prisma = freshApp.get(PrismaService);
+      const auth = freshApp.get(AuthService);
+      const passwordHash = await auth.hashPassword(TEST_ADMIN.password);
+      const adminUser = await prisma.adminUser.upsert({
+        where: { email: TEST_ADMIN.email },
+        create: {
+          fullName: TEST_ADMIN.fullName,
+          email: TEST_ADMIN.email,
+          passwordHash,
+          role: 'ADMIN',
+          active: true,
+        },
+        update: { passwordHash, role: 'ADMIN', active: true },
+      });
+      const agent = client(freshApp);
+      const ip = { ...CSRF, 'X-Forwarded-For': '203.0.113.90' };
+
+      const first = await agent
+        .post('/api/v1/auth/login')
+        .set(ip)
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(200);
+      await agent.get('/api/v1/auth/me').expect(200);
+      await agent.post('/api/v1/auth/logout').set(ip).expect(200);
+      const loggedOutMe = await agent.get('/api/v1/auth/me').expect(401);
+      expect(loggedOutMe.body.hasRefresh).toBe(false);
+
+      const second = await agent
+        .post('/api/v1/auth/login')
+        .set(ip)
+        .send({ email: TEST_ADMIN.email, password: TEST_ADMIN.password })
+        .expect(200);
+      expect(second.body.id).toBe(first.body.id);
+      await agent.get('/api/v1/auth/me').expect(200);
+
+      const recentLogs = await prisma.auditLog.findMany({
+        where: { actorId: adminUser.id, action: { in: ['LOGIN', 'LOGOUT'] } },
+        orderBy: { createdAt: 'desc' },
+        take: 3,
+      });
+      expect(recentLogs.map((l) => l.action)).toContain('LOGIN');
+      expect(recentLogs.map((l) => l.action)).toContain('LOGOUT');
+
+      await agent.post('/api/v1/auth/logout').set(ip).expect(200);
+    } finally {
+      if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrustProxy;
+      await freshApp?.close();
+    }
+  });
+
   it('recovers /auth/refresh from transient DB drop and never invalidates valid sessions during a temporary outage', async () => {
     const admin = await adminClient(app);
     const prisma = app.get(PrismaService);
 
-    // 1) Transient DB termination on first lookup recovers via withRetry without losing session
+    // 1) Transient DB termination on first session-lookup query recovers via withRetry without losing session
+    let refreshLookups = 0;
+    const origQueryRaw = prisma.$queryRaw.bind(prisma);
     const spyOnce = vi
-      .spyOn(prisma.adminSession, 'findUnique')
-      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+      .spyOn(prisma, '$queryRaw')
+      .mockImplementation(((...args: Parameters<PrismaService['$queryRaw']>) => {
+        const sql = Array.isArray(args[0]) ? args[0].join(' ') : '';
+        if (sql.includes('refresh_token_hash')) {
+          refreshLookups++;
+          if (refreshLookups === 1) {
+            return Promise.reject(new Error('Connection terminated unexpectedly'));
+          }
+        }
+        return origQueryRaw(...args);
+      }) as PrismaService['$queryRaw']);
     try {
       await admin.post('/api/v1/auth/refresh').set(CSRF).expect(200);
-      expect(spyOnce).toHaveBeenCalledTimes(2);
+      expect(refreshLookups).toBe(2);
     } finally {
       spyOnce.mockRestore();
     }
 
     // 2) Sustained temporary outage returns 503 WITHOUT clearing session cookies or revoking DB row
     const spyOutage = vi
-      .spyOn(prisma.adminSession, 'findUnique')
+      .spyOn(prisma, '$queryRaw')
       .mockRejectedValue(new Error('Connection terminated unexpectedly'));
     let outageRes;
     try {

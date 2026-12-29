@@ -304,4 +304,81 @@ describe('databaseProblem, pool configuration & transient recovery', () => {
       await prisma.onModuleDestroy();
     }
   });
+
+  it('caches positive schema readiness while still probing DB liveness and never caches failures', async () => {
+    const origUrl = process.env.DATABASE_URL;
+    const origCors = process.env.CORS_ORIGINS;
+    const origJwt = process.env.JWT_ACCESS_SECRET;
+    process.env.DATABASE_URL = 'postgresql://postgres:postgres@127.0.0.1:5432/test';
+    process.env.CORS_ORIGINS = 'http://localhost:3000';
+    process.env.JWT_ACCESS_SECRET = 'test-secret-0123456789abcdef01234567';
+    const prisma = new PrismaService(new AppConfig());
+    const { MIGRATIONS } = await import('./prisma.service.js');
+    let phase: 'ready' | 'missing' | 'down' = 'ready';
+    let calls = 0;
+    prisma.$queryRaw = (async (strings: TemplateStringsArray) => {
+      calls++;
+      const sql = strings.join(' ');
+      if (phase === 'down') {
+        throw new Error('Connection terminated unexpectedly');
+      }
+      if (sql.includes('to_regclass')) {
+        return [{ found: true }];
+      }
+      if (sql.includes('migration_name')) {
+        return phase === 'ready' ? MIGRATIONS.map((name) => ({ name })) : [];
+      }
+      return [{ '?column?': 1 }];
+    }) as unknown as PrismaService['$queryRaw'];
+    try {
+      // First check runs full migration verification (2 queries).
+      expect(await prisma.schemaStatus({ retries: 0 })).toEqual({ ready: true, pending: [] });
+      expect(calls).toBe(2);
+
+      // Subsequent check within TTL only runs lightweight SELECT 1 (1 query).
+      expect(await prisma.schemaStatus({ retries: 0 })).toEqual({ ready: true, pending: [] });
+      expect(calls).toBe(3);
+
+      // If DB drops, cache invalidates and error propagates immediately.
+      phase = 'down';
+      await expect(prisma.schemaStatus({ retries: 0 })).rejects.toThrow();
+      expect(calls).toBe(4);
+
+      // After recovery, unready schema is never cached.
+      phase = 'missing';
+      const unready1 = await prisma.schemaStatus({ retries: 0 });
+      const unready2 = await prisma.schemaStatus({ retries: 0 });
+      expect(unready1.ready).toBe(false);
+      expect(unready2.ready).toBe(false);
+      expect(calls).toBe(8);
+
+      // Concurrent retries:0 health probes coalesce cleanly while retries:2 stays separate.
+      let probeCalls = 0;
+      let releaseProbe!: () => void;
+      const probeGate = new Promise<void>((resolve) => {
+        releaseProbe = resolve;
+      });
+      prisma.$queryRaw = (async (strings: TemplateStringsArray) => {
+        probeCalls++;
+        const sql = strings.join(' ');
+        if (sql.includes('to_regclass')) {
+          await probeGate;
+          return [{ found: true }];
+        }
+        return MIGRATIONS.map((name) => ({ name }));
+      }) as unknown as PrismaService['$queryRaw'];
+      const p1 = prisma.schemaStatus({ retries: 0 });
+      const p2 = prisma.schemaStatus({ retries: 0 });
+      releaseProbe();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1).toEqual({ ready: true, pending: [] });
+      expect(r2).toEqual({ ready: true, pending: [] });
+      expect(probeCalls).toBe(2);
+    } finally {
+      process.env.DATABASE_URL = origUrl;
+      process.env.CORS_ORIGINS = origCors;
+      process.env.JWT_ACCESS_SECRET = origJwt;
+      await prisma.onModuleDestroy();
+    }
+  });
 });

@@ -80,6 +80,7 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
           thankYouMessage: (originalSettings.thankYouMessage as string | null) ?? null,
           receiptPrefix: originalSettings.receiptPrefix as string,
           receiptFooter: (originalSettings.receiptFooter as string | null) ?? null,
+          paperWidthMm: (originalSettings.paperWidthMm as number) ?? 100,
           gstEnabled: originalSettings.gstEnabled as boolean,
           pricesIncludeGst: originalSettings.pricesIncludeGst as boolean,
         },
@@ -226,14 +227,40 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       config.jwtAccessSecret,
       { algorithm: 'HS256', expiresIn: -10 },
     );
-    await client(app)
+    const expiredNoRefresh = await client(app)
       .get('/api/v1/auth/me')
       .set('Cookie', `bnb_access=${expiredToken}`)
+      .expect(401);
+    expect(expiredNoRefresh.body.hasRefresh).toBe(false);
+
+    // Expired access cookie accompanied by a refresh cookie signals refresh is worth attempting.
+    const expiredWithRefresh = await client(app)
+      .get('/api/v1/auth/me')
+      .set('Cookie', `bnb_access=${expiredToken}; bnb_refresh=present`)
+      .expect(401);
+    expect(expiredWithRefresh.body.hasRefresh).toBe(true);
+
+    // Malformed non-UUID session ID is rejected cleanly as 401 (no DB cast error).
+    const malformedSidToken = jwt.sign(
+      {
+        sub: loggedIn.body.id,
+        email: TEST_ADMIN.email,
+        role: 'ADMIN',
+        sid: 'not-a-uuid',
+        typ: 'access',
+      },
+      config.jwtAccessSecret,
+      { algorithm: 'HS256', expiresIn: 60 },
+    );
+    await client(app)
+      .get('/api/v1/auth/me')
+      .set('Cookie', `bnb_access=${malformedSidToken}`)
       .expect(401);
 
     // Logout must immediately invalidate both access and refresh cookies.
     await agent.post('/api/v1/auth/logout').set(CSRF).expect(200);
-    await agent.get('/api/v1/auth/me').expect(401);
+    const afterLogoutMe = await agent.get('/api/v1/auth/me').expect(401);
+    expect(afterLogoutMe.body.hasRefresh).toBe(false);
     await agent.post('/api/v1/auth/refresh').set(CSRF).expect(401);
   });
 

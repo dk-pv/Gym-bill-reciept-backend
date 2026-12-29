@@ -6,6 +6,7 @@ import {
   Post,
   Req,
   Res,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
@@ -16,7 +17,6 @@ import {
   type AuthenticatedRequest,
   OptionalAuth,
   REFRESH_COOKIE,
-  Roles,
 } from './auth.guard.js';
 import { AuthService } from './auth.service.js';
 
@@ -66,10 +66,21 @@ export class AuthController {
   }
 
   @Get('me')
-  @Roles('ADMIN', 'STAFF')
+  @OptionalAuth()
   me(@Req() req: AuthenticatedRequest) {
+    if (
+      !req.admin ||
+      (req.admin.role !== 'ADMIN' && req.admin.role !== 'STAFF')
+    ) {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: 'Authentication required',
+        // Tells the client whether calling /auth/refresh has a cookie to try, avoiding a doomed round trip.
+        hasRefresh: Boolean(req.cookies?.[REFRESH_COOKIE]),
+      });
+    }
     const { id, fullName, email, mobile, role, active, lastLoginAt } =
-      req.admin!;
+      req.admin;
     return {
       id,
       fullName: fullName ?? email ?? 'User',

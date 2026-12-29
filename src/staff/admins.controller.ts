@@ -165,9 +165,11 @@ export class AdminsService {
         select: ADMIN_SELECT,
       }),
     );
-    const activeCount = await this.prisma.withRetry(() =>
-      this.prisma.adminUser.count({ where: { role: 'ADMIN', active: true } }),
-    );
+    const activeCount = q
+      ? await this.prisma.withRetry(() =>
+          this.prisma.adminUser.count({ where: { role: 'ADMIN', active: true } }),
+        )
+      : rows.filter((u) => u.active).length;
     return {
       data: rows.map((u) => ({ ...u, fullName: u.fullName ?? u.email ?? 'Admin' })),
       total: rows.length,

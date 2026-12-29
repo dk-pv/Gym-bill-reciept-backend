@@ -156,7 +156,7 @@ export class FontsController {
 
   /** A receipt font file, for the browser preview (same files as the PDFs). */
   @Get(':key')
-  @Header('Cache-Control', 'public, max-age=3600')
+  @Header('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800')
   @Header('Cross-Origin-Resource-Policy', 'cross-origin') // loaded by the web app's origin
   file(@Param('key') key: string) {
     const font = RECEIPT_FONTS.find((f) => f.key === key);

@@ -124,6 +124,10 @@ const toIssuer = (settings: SettingsWithAssets): Issuer => ({
 const COUNTERS = Prisma.raw(`"${DB_SCHEMA}"."receipt_counters"`);
 const RECEIPTS = Prisma.raw(`"${DB_SCHEMA}"."receipts"`);
 const MEMBERS = Prisma.raw(`"${DB_SCHEMA}"."members"`);
+const ADMINS = Prisma.raw(`"${DB_SCHEMA}"."admins"`);
+const RECEIPT_STATUS_TYPE = Prisma.raw(`"${DB_SCHEMA}"."ReceiptStatus"`);
+const ADMIN_ROLE_TYPE = Prisma.raw(`"${DB_SCHEMA}"."AdminRole"`);
+const MEMBER_STATUS_TYPE = Prisma.raw(`"${DB_SCHEMA}"."MemberStatus"`);
 const IST_CLOCK = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
   hour: '2-digit',
@@ -138,15 +142,51 @@ const IST_CLOCK = new Intl.DateTimeFormat('en-IN', {
  */
 const TEMPORARY_ITEM_PREFIX = 'TEST - ';
 
+const MAX_PDF_IMAGE_CACHE_ENTRIES = 16;
+const MAX_PDF_IMAGE_CACHE_BYTES = 8 * 1024 * 1024;
+
 @Injectable()
 export class ReceiptsService {
   private readonly log = new Logger('Receipts');
+  /** Bounded LRU cache of immutable logo / media_asset PDF-ready buffers (never stores receipts or billing data). */
+  private readonly pdfImageCache = new Map<string, Buffer>();
+  private pdfImageCacheBytes = 0;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly audit: AuditService,
   ) {}
+
+  private getCachedPdfImage(key: string): Buffer | undefined {
+    const hit = this.pdfImageCache.get(key);
+    if (!hit) return undefined;
+    // Refresh recency (LRU).
+    this.pdfImageCache.delete(key);
+    this.pdfImageCache.set(key, hit);
+    return hit;
+  }
+
+  private setCachedPdfImage(key: string, buf: Buffer): void {
+    if (buf.byteLength === 0 || buf.byteLength > MAX_PDF_IMAGE_CACHE_BYTES) return;
+    const prev = this.pdfImageCache.get(key);
+    if (prev) {
+      this.pdfImageCacheBytes -= prev.byteLength;
+      this.pdfImageCache.delete(key);
+    }
+    while (
+      this.pdfImageCache.size >= MAX_PDF_IMAGE_CACHE_ENTRIES ||
+      this.pdfImageCacheBytes + buf.byteLength > MAX_PDF_IMAGE_CACHE_BYTES
+    ) {
+      const oldestKey = this.pdfImageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.pdfImageCache.get(oldestKey)!;
+      this.pdfImageCacheBytes -= oldest.byteLength;
+      this.pdfImageCache.delete(oldestKey);
+    }
+    this.pdfImageCache.set(key, buf);
+    this.pdfImageCacheBytes += buf.byteLength;
+  }
 
   /**
    * Server-side totals for the editor and the save confirmation: everything the receipt
@@ -862,10 +902,16 @@ export class ReceiptsService {
     }
     const sha256 = issuer.logoSha256;
     if (!sha256) return undefined;
+    const cacheKey = `logo:${sha256}`;
+    const cached = this.getCachedPdfImage(cacheKey);
+    if (cached) return cached;
     const logo = await this.prisma.withRetry(() =>
       this.prisma.logo.findUnique({ where: { sha256 } }),
     );
-    return logo ? Buffer.from(logo.data) : undefined;
+    if (!logo) return undefined;
+    const buf = Buffer.from(logo.data);
+    this.setCachedPdfImage(cacheKey, buf);
+    return buf;
   }
 
   async receiptImages(receipt: ReceiptDetail): Promise<{
@@ -886,6 +932,9 @@ export class ReceiptsService {
   }
 
   private async loadAssetPdfBuffer(id: string): Promise<Buffer | undefined> {
+    const cacheKey = `asset:${id}`;
+    const cached = this.getCachedPdfImage(cacheKey);
+    if (cached) return cached;
     const asset = await this.prisma.withRetry(() =>
       this.prisma.mediaAsset.findUnique({ where: { id } }),
     );
@@ -897,7 +946,9 @@ export class ReceiptsService {
           ? Buffer.from(asset.data)
           : undefined;
     if (!raw) return undefined;
-    return this.storage.toPdfDrawable(raw, asset.contentType);
+    const drawable = await this.storage.toPdfDrawable(raw, asset.contentType);
+    this.setCachedPdfImage(cacheKey, drawable);
+    return drawable;
   }
 
   async list(query: ListReceiptsQuery, viewer?: AuthenticatedAdmin) {
@@ -1003,24 +1054,24 @@ export class ReceiptsService {
     return this.prisma.withRetry(async () => {
       if (scopedUserId) {
         const receiptScope = { createdByAdminId: scopedUserId };
-        const todayAgg = await this.prisma.receipt.aggregate({
-          where: {
-            ...receiptScope,
-            status: 'ISSUED',
-            issuedAt: { gte: todayStart, lt: tomorrowStart },
-          },
-          _count: true,
-          _sum: { total: true },
-        });
-        const monthAgg = await this.prisma.receipt.aggregate({
-          where: {
-            ...receiptScope,
-            status: 'ISSUED',
-            issuedAt: { gte: thisMonthStart, lt: nextMonthStart },
-          },
-          _count: true,
-          _sum: { total: true },
-        });
+        const [agg] = await this.prisma.$queryRaw<
+          {
+            today_count: number;
+            today_sum: string;
+            month_count: number;
+            month_sum: string;
+          }[]
+        >`
+          SELECT
+            COUNT(*) FILTER (WHERE "issued_at" >= ${todayStart} AND "issued_at" < ${tomorrowStart})::int AS "today_count",
+            COALESCE(SUM("total") FILTER (WHERE "issued_at" >= ${todayStart} AND "issued_at" < ${tomorrowStart}), 0)::text AS "today_sum",
+            COUNT(*) FILTER (WHERE "issued_at" >= ${thisMonthStart} AND "issued_at" < ${nextMonthStart})::int AS "month_count",
+            COALESCE(SUM("total") FILTER (WHERE "issued_at" >= ${thisMonthStart} AND "issued_at" < ${nextMonthStart}), 0)::text AS "month_sum"
+          FROM ${RECEIPTS}
+          WHERE "created_by_admin_id" = ${scopedUserId}::uuid
+            AND "status" = 'ISSUED'::${RECEIPT_STATUS_TYPE}
+            AND "issued_at" >= ${thisMonthStart < todayStart ? thisMonthStart : todayStart}
+            AND "issued_at" < ${nextMonthStart > tomorrowStart ? nextMonthStart : tomorrowStart}`;
         const recentReceipts = await this.prisma.receipt.findMany({
           where: receiptScope,
           orderBy: { issuedAt: 'desc' },
@@ -1048,47 +1099,48 @@ export class ReceiptsService {
         });
         return {
           today: {
-            receiptCount: todayAgg._count,
-            totalAmount: (todayAgg._sum.total ?? new Decimal(0)).toString(),
+            receiptCount: Number(agg?.today_count ?? 0),
+            totalAmount: new Decimal(agg?.today_sum ?? '0').toString(),
           },
           month: {
-            receiptCount: monthAgg._count,
-            totalAmount: (monthAgg._sum.total ?? new Decimal(0)).toString(),
+            receiptCount: Number(agg?.month_count ?? 0),
+            totalAmount: new Decimal(agg?.month_sum ?? '0').toString(),
           },
           recentReceipts,
         };
       }
 
       await syncAllMemberMemberships(this.prisma, today);
-      // Sequential count queries keep Neon/pg single-client usage warning-free and avoid loading rows.
       const todayDate = new Date(`${today}T00:00:00.000Z`);
-      const soonDate = new Date(todayDate.getTime() + 7 * 86_400_000);
-      const totalReceipts = await this.prisma.receipt.count({
-        where: { status: 'ISSUED' },
-      });
-      const activeStaff = await this.prisma.adminUser.count({
-        where: { role: 'STAFF', active: true },
-      });
-      const activeMembers = await this.prisma.member.count({
-        where: {
-          status: 'ACTIVE',
-          OR: [
-            { membershipExpiryDate: null },
-            { membershipExpiryDate: { gte: todayDate } },
-          ],
-        },
-      });
-      const expiringSoon = await this.prisma.member.count({
-        where: {
-          status: 'ACTIVE',
-          membershipExpiryDate: { gte: todayDate, lte: soonDate },
-        },
-      });
+      const soonYmd = new Date(todayDate.getTime() + 7 * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
+      // Single round-trip scalar-subquery count keeps dashboard fast and avoids pool pressure.
+      const [counts] = await this.prisma.$queryRaw<
+        {
+          total_receipts: number;
+          active_staff: number;
+          active_members: number;
+          expiring_soon: number;
+        }[]
+      >`
+        SELECT
+          (SELECT COUNT(*)::int FROM ${RECEIPTS} WHERE "status" = 'ISSUED'::${RECEIPT_STATUS_TYPE}) AS "total_receipts",
+          (SELECT COUNT(*)::int FROM ${ADMINS} WHERE "role" = 'STAFF'::${ADMIN_ROLE_TYPE} AND "active" = true) AS "active_staff",
+          (SELECT COUNT(*)::int FROM ${MEMBERS}
+            WHERE "status" = 'ACTIVE'::${MEMBER_STATUS_TYPE}
+              AND ("membership_expiry_date" IS NULL OR "membership_expiry_date" >= ${today}::date)
+          ) AS "active_members",
+          (SELECT COUNT(*)::int FROM ${MEMBERS}
+            WHERE "status" = 'ACTIVE'::${MEMBER_STATUS_TYPE}
+              AND "membership_expiry_date" >= ${today}::date
+              AND "membership_expiry_date" <= ${soonYmd}::date
+          ) AS "expiring_soon"`;
       return {
-        totalReceipts,
-        activeStaff,
-        activeMembers,
-        expiringSoon,
+        totalReceipts: Number(counts?.total_receipts ?? 0),
+        activeStaff: Number(counts?.active_staff ?? 0),
+        activeMembers: Number(counts?.active_members ?? 0),
+        expiringSoon: Number(counts?.expiring_soon ?? 0),
       };
     });
   }

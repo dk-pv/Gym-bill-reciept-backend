@@ -378,6 +378,8 @@ export function createPgPool(connectionString: string): pg.Pool {
   });
 }
 
+const SCHEMA_READY_TTL_MS = 60_000;
+
 @Injectable()
 export class PrismaService
   extends PrismaClient
@@ -387,6 +389,8 @@ export class PrismaService
   private readonly pool: pg.Pool;
   private shuttingDown = false;
   private shutdownPromise: Promise<void> | null = null;
+  private schemaReadyUntil = 0;
+  private schemaProbeInFlight: Promise<{ ready: boolean; pending: string[] }> | null = null;
 
   get isShuttingDown(): boolean {
     return this.shuttingDown;
@@ -448,9 +452,33 @@ export class PrismaService
     }
   }
 
-  /** Whether every migration of this build is applied. Throws when the database is unreachable. */
-  async schemaStatus(options: { retries?: number } = {}) {
-    return this.withRetry(async () => {
+  /**
+   * Whether every migration of this build is applied. Throws when the database is unreachable.
+   * When schema was recently verified ready (within 60s), verifies live DB connectivity with
+   * a lightweight `SELECT 1` instead of re-scanning `_prisma_migrations`. Never caches failures
+   * or unready states.
+   */
+  async schemaStatus(options: { retries?: number; force?: boolean } = {}) {
+    const retries = options.retries ?? 2;
+    const force = options.force ?? false;
+
+    if (!force && Date.now() < this.schemaReadyUntil) {
+      try {
+        await this.withRetry(() => this.$queryRaw`SELECT 1`, retries);
+        return { ready: true, pending: [] as string[] };
+      } catch (e) {
+        this.schemaReadyUntil = 0;
+        throw e;
+      }
+    }
+
+    // Only coalesce fast-fail health probes (retries === 0) so /health never stalls behind startupCheck retries.
+    const canCoalesce = !force && retries === 0;
+    if (canCoalesce && this.schemaProbeInFlight) {
+      return this.schemaProbeInFlight;
+    }
+
+    const run = this.withRetry(async () => {
       const history = `${DB_SCHEMA}._prisma_migrations`;
       const [{ found }] = await this.$queryRaw<{ found: boolean }[]>`
         SELECT to_regclass(${history}) IS NOT NULL AS found`;
@@ -462,8 +490,29 @@ export class PrismaService
           ).map((r) => r.name)
         : [];
       const pending = MIGRATIONS.filter((m) => !applied.includes(m));
-      return { ready: found && !pending.length, pending };
-    }, options.retries ?? 2);
+      const ready = found && !pending.length;
+      if (ready) {
+        this.schemaReadyUntil = Date.now() + SCHEMA_READY_TTL_MS;
+      } else {
+        this.schemaReadyUntil = 0;
+      }
+      return { ready, pending };
+    }, retries).then(
+      (result) => result,
+      (err) => {
+        this.schemaReadyUntil = 0;
+        throw err;
+      },
+    ).finally(() => {
+      if (this.schemaProbeInFlight === run) {
+        this.schemaProbeInFlight = null;
+      }
+    });
+
+    if (canCoalesce) {
+      this.schemaProbeInFlight = run;
+    }
+    return run;
   }
 
   /** Checked once at start, so a missing or shared database is reported plainly, not only as failing requests. */

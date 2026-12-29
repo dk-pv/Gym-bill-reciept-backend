@@ -155,6 +155,17 @@ export class AuditService {
               orderBy: { createdAt: 'desc' },
               skip,
               take: query.pageSize,
+              select: {
+                id: true,
+                actorId: true,
+                actorName: true,
+                actorRole: true,
+                action: true,
+                targetType: true,
+                targetId: true,
+                summary: true,
+                createdAt: true,
+              },
             });
       return { total, data };
     });

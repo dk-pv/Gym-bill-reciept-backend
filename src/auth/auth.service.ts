@@ -18,9 +18,16 @@ import { STRONG_PASSWORD_PATTERN } from '../common/password.js';
 import { AppConfig } from '../config.js';
 import {
   databaseProblem,
+  DB_SCHEMA,
   PrismaService,
 } from '../database/prisma.service.js';
+import { Prisma } from '../generated/prisma/client.js';
 import type { AdminRole } from '../generated/prisma/enums.js';
+
+const ADMIN_SESSIONS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."admin_sessions"`);
+const ADMINS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."admins"`);
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 import {
   ACCESS_COOKIE,
   type AccessTokenPayload,
@@ -180,14 +187,19 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    // Exact lowercase lookup hits the unique B-tree index; fall back to case-insensitive for legacy rows.
     const admin = email
-      ? await this.prisma.withRetry(() =>
-          this.prisma.adminUser.findFirst({
+      ? await this.prisma.withRetry(async () => {
+          const exact = await this.prisma.adminUser.findUnique({
+            where: { email },
+          });
+          if (exact) return exact;
+          return this.prisma.adminUser.findFirst({
             where: {
               email: { equals: email, mode: 'insensitive' },
             },
-          }),
-        )
+          });
+        })
       : null;
 
     const ok = await this.verifyPassword(
@@ -243,20 +255,22 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         lastUsedAt: now,
       },
     });
-    await this.prisma.adminUser.update({
-      where: { id: admin.id },
-      data: { lastLoginAt: now },
-    });
     const label = admin.email ?? admin.id;
-    await this.audit.record({
-      actorId: admin.id,
-      actorName: admin.fullName?.trim() || admin.email || null,
-      actorRole: admin.role,
-      action: 'LOGIN',
-      targetType: 'auth',
-      targetId: admin.id,
-      summary: `${admin.role} "${label}" signed in`,
-    });
+    await Promise.all([
+      this.prisma.adminUser.update({
+        where: { id: admin.id },
+        data: { lastLoginAt: now },
+      }),
+      this.audit.record({
+        actorId: admin.id,
+        actorName: admin.fullName?.trim() || admin.email || null,
+        actorRole: admin.role,
+        action: 'LOGIN',
+        targetType: 'auth',
+        targetId: admin.id,
+        summary: `${admin.role} "${label}" signed in`,
+      }),
+    ]);
     this.maybePruneExpiredSessions(now);
     this.setSessionCookies(res, accessToken, refreshToken);
     this.log.log(`${admin.role} "${label}" signed in`);
@@ -296,28 +310,62 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException('Session expired');
     }
 
-    const session = await this.prisma.withRetry(() =>
-      this.prisma.adminSession.findUnique({
-        where: { id: payload.sid },
-        include: { admin: true },
-      }),
+    if (!UUID_PATTERN.test(payload.sid) || !UUID_PATTERN.test(payload.sub)) {
+      this.clearSessionCookies(res);
+      throw new UnauthorizedException('Session expired');
+    }
+
+    const [session] = await this.prisma.withRetry(() =>
+      this.prisma.$queryRaw<
+        {
+          id: string;
+          admin_id: string;
+          refresh_token_hash: string;
+          revoked_at: Date | null;
+          expires_at: Date;
+          last_used_at: Date | null;
+          full_name: string | null;
+          email: string | null;
+          mobile: string | null;
+          role: AdminRole;
+          active: boolean;
+          last_login_at: Date | null;
+        }[]
+      >`
+        SELECT
+          s."id",
+          s."admin_id",
+          s."refresh_token_hash",
+          s."revoked_at",
+          s."expires_at",
+          s."last_used_at",
+          a."full_name",
+          a."email",
+          a."mobile",
+          a."role",
+          a."active",
+          a."last_login_at"
+        FROM ${ADMIN_SESSIONS_TABLE} AS s
+        INNER JOIN ${ADMINS_TABLE} AS a ON a."id" = s."admin_id"
+        WHERE s."id" = ${payload.sid}::uuid
+        LIMIT 1`,
     );
     const now = new Date();
     if (
       !session ||
-      session.revokedAt ||
-      session.expiresAt <= now ||
-      session.adminId !== payload.sub ||
-      !session.admin.active
+      session.revoked_at ||
+      session.expires_at <= now ||
+      session.admin_id !== payload.sub ||
+      !session.active
     ) {
       this.clearSessionCookies(res);
       throw new UnauthorizedException('Session expired');
     }
 
     const presentedHash = sha256(refreshToken);
-    if (!sameHash(presentedHash, session.refreshTokenHash)) {
-      const msSinceLastUse = session.lastUsedAt
-        ? now.getTime() - session.lastUsedAt.getTime()
+    if (!sameHash(presentedHash, session.refresh_token_hash)) {
+      const msSinceLastUse = session.last_used_at
+        ? now.getTime() - session.last_used_at.getTime()
         : Infinity;
       if (msSinceLastUse < 2_000) {
         // Concurrent request racing immediately after an adjacent rotation: reject this caller
@@ -334,9 +382,9 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     }
 
     const rotated = this.issueTokens(
-      session.admin.id,
-      session.admin.email,
-      session.admin.role,
+      session.admin_id,
+      session.email,
+      session.role,
       session.id,
     );
     // Atomic CAS: only rotate if refreshTokenHash still matches and session wasn't concurrently updated/revoked.
@@ -366,13 +414,13 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     }
     this.setSessionCookies(res, rotated.accessToken, rotated.refreshToken);
     return {
-      id: session.admin.id,
-      fullName: session.admin.fullName ?? session.admin.email ?? 'User',
-      email: session.admin.email,
-      mobile: session.admin.mobile,
-      role: session.admin.role,
-      active: session.admin.active,
-      lastLoginAt: session.admin.lastLoginAt,
+      id: session.admin_id,
+      fullName: session.full_name ?? session.email ?? 'User',
+      email: session.email,
+      mobile: session.mobile,
+      role: session.role,
+      active: session.active,
+      lastLoginAt: session.last_login_at,
     };
   }
 
@@ -392,21 +440,29 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         // Invalid/expired cookie: still clear cookies below.
       }
     }
+    const ops: Promise<unknown>[] = [];
     if (sessionId) {
-      await this.prisma.adminSession.updateMany({
-        where: { id: sessionId, revokedAt: null },
-        data: { revokedAt: new Date() },
-      });
+      ops.push(
+        this.prisma.adminSession.updateMany({
+          where: { id: sessionId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        }),
+      );
     }
     if (admin) {
       const label = admin.email ?? admin.fullName ?? admin.id;
-      await this.audit.record({
-        actor: admin,
-        action: 'LOGOUT',
-        targetType: 'auth',
-        targetId: admin.id,
-        summary: `${admin.role} "${label}" signed out`,
-      });
+      ops.push(
+        this.audit.record({
+          actor: admin,
+          action: 'LOGOUT',
+          targetType: 'auth',
+          targetId: admin.id,
+          summary: `${admin.role} "${label}" signed out`,
+        }),
+      );
+    }
+    if (ops.length) {
+      await Promise.all(ops);
     }
     this.clearSessionCookies(res);
     return { ok: true };

@@ -362,7 +362,9 @@ export class MembersService {
               skip,
               take: query.pageSize,
               include: {
-                membershipPlan: true,
+                membershipPlan: {
+                  select: { id: true, name: true },
+                },
               },
             });
       return { total, data };
