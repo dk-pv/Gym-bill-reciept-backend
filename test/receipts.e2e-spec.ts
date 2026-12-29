@@ -1624,19 +1624,21 @@ describe('Billing (e2e)', () => {
 
   describe('independent Personal Training & walk-in PT-only receipts', () => {
     const ptItem = (
+      ptStaffId: string | undefined,
       ptSections: number,
       ptDurationMonths: number,
       extra: Record<string, unknown> = {},
     ) => ({
       itemType: 'PERSONAL_TRAINING',
       quantity: 1,
+      ...(ptStaffId !== undefined ? { ptStaffId } : {}),
       ptSections,
       ptDurationMonths,
       ...extra,
     });
 
-    it('supports dedicated admin PT config, walk-in PT-only receipts, validation, rate history, reissue, hard delete, and RBAC', async () => {
-      const staff = await staffClient(app, 'ptstaff', 'PtStaffPass123!', 'PT Staff');
+    it('supports per-staff PT pricing, walk-in PT-only receipts, validation, immutable snapshots, reissue, hard delete, and RBAC', async () => {
+      const staff = await staffClient(app, 'ptstaff', 'PtStaffPass123!', 'PT Cashier');
       const otherStaff = await staffClient(
         app,
         'ptotherstaff',
@@ -1646,104 +1648,143 @@ describe('Billing (e2e)', () => {
       const beforeMembers = await prisma.member.count();
       const beforeHistory = await prisma.membershipHistory.count();
 
-      // 1. PT starts disabled -> rejected on quote and create; staff cannot enable or edit rate.
-      await agent
-        .put('/api/v1/settings/personal-training')
-        .set(CSRF)
-        .send({ ptEnabled: true })
-        .expect(400);
-      await agent
-        .put('/api/v1/settings/personal-training')
-        .set(CSRF)
-        .send({ ptEnabled: false })
-        .expect(200);
-      await staff
-        .put('/api/v1/settings/personal-training')
-        .set(CSRF)
-        .send({ ptEnabled: true, ptRatePerSession: '300' })
-        .expect(403);
+      // 1. Create PT-enabled STAFF accounts (Rahul ₹800, Arun ₹500) + a non-PT STAFF account.
+      const rahul = (
+        await agent
+          .post('/api/v1/admin/staff')
+          .set(CSRF)
+          .send({
+            fullName: 'Rahul',
+            email: 'rahul.pt.receipts@test.local',
+            password: 'RahulPtPassword123!',
+            confirmPassword: 'RahulPtPassword123!',
+            active: true,
+            ptEnabled: true,
+            ptRatePerSession: '800',
+          })
+          .expect(201)
+      ).body as { id: string; fullName: string; ptRatePerSession: string };
+      const arun = (
+        await agent
+          .post('/api/v1/admin/staff')
+          .set(CSRF)
+          .send({
+            fullName: 'Arun',
+            email: 'arun.pt.receipts@test.local',
+            password: 'ArunPtPassword123!',
+            confirmPassword: 'ArunPtPassword123!',
+            active: true,
+            ptEnabled: true,
+            ptRatePerSession: '500',
+          })
+          .expect(201)
+      ).body as { id: string; fullName: string; ptRatePerSession: string };
+      const nonPtStaff = (
+        await agent
+          .post('/api/v1/admin/staff')
+          .set(CSRF)
+          .send({
+            fullName: 'No PT Desk',
+            email: 'nopt.receipts@test.local',
+            password: 'NoPtPassword123!',
+            confirmPassword: 'NoPtPassword123!',
+            active: true,
+          })
+          .expect(201)
+      ).body as { id: string };
+      const adminRow = await prisma.adminUser.findFirstOrThrow({
+        where: { role: 'ADMIN' },
+        select: { id: true },
+      });
+
+      // Global gym_settings.ptEnabled remains false — staff-based PT works independently of it!
+      const globalCfg = await agent.get('/api/v1/settings/personal-training').expect(200);
+      expect(globalCfg.body.ptEnabled).toBe(false);
+
+      // Dropdown endpoint returns only active PT-enabled STAFF sorted by name.
+      const ptDropdown = await staff.get('/api/v1/billing/pt-staff').expect(200);
+      expect(ptDropdown.body.map((s: { fullName: string }) => s.fullName)).toEqual([
+        'Arun',
+        'Rahul',
+      ]);
+
+      // 2. Reject missing/ineligible ptStaffId, invalid sessions/duration, qty != 1, dupes, and spoofed fields.
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(undefined, 5, 3)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(nonPtStaff.id, 5, 3)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(adminRow.id, 5, 3)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(rahul.id, 0, 1)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(rahul.id, 101, 1)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(rahul.id, 5, 0)] }).expect(400);
+      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(rahul.id, 5, 13)] }).expect(400);
       await agent
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [ptItem(5, 3)] })
-        .expect(400);
-
-      // 2. Admin enables PT with ₹300/session (independent of any membership plan row).
-      const cfg = await agent
-        .put('/api/v1/settings/personal-training')
-        .set(CSRF)
-        .send({ ptEnabled: true, ptRatePerSession: '300' })
-        .expect(200);
-      expect(cfg.body.ptEnabled).toBe(true);
-      expect(Number(cfg.body.ptRatePerSession)).toBe(300);
-
-      const settingsRead = await staff.get('/api/v1/settings').expect(200);
-      expect(settingsRead.body.ptEnabled).toBe(true);
-      expect(Number(settingsRead.body.ptRatePerSession)).toBe(300);
-
-      // Updating unrelated business details preserves PT settings.
-      await putSettings({ businessName: 'Test Gym' }).expect(200);
-      const afterBizPut = await agent.get('/api/v1/settings/personal-training').expect(200);
-      expect(afterBizPut.body.ptEnabled).toBe(true);
-      expect(Number(afterBizPut.body.ptRatePerSession)).toBe(300);
-
-      // 3. Invalid sessions, durations, quantity, duplicates, and client price overrides rejected.
-      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(0, 1)] }).expect(400);
-      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(101, 1)] }).expect(400);
-      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(5, 0)] }).expect(400);
-      await agent.post('/api/v1/receipts/quote').set(CSRF).send({ items: [ptItem(5, 13)] }).expect(400);
-      await agent
-        .post('/api/v1/receipts/quote')
-        .set(CSRF)
-        .send({ items: [ptItem(5, 3, { unitPrice: '10' })] })
+        .send({ items: [ptItem(rahul.id, 5, 3, { unitPrice: '10' })] })
         .expect(400);
       await agent
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [ptItem(5, 3, { quantity: 2 })] })
+        .send({ items: [ptItem(rahul.id, 5, 3, { ptRatePerSection: '10' })] })
         .expect(400);
       await agent
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [ptItem(5, 3), ptItem(2, 1)] })
+        .send({ items: [ptItem(rahul.id, 5, 3, { ptStaffName: 'Fake' })] })
+        .expect(400);
+      await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(rahul.id, 5, 3, { quantity: 2 })] })
+        .expect(400);
+      await agent
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(rahul.id, 5, 3), ptItem(arun.id, 2, 1)] })
         .expect(400);
 
-      // 4. Same sessions with different durations (1, 3, 5, 12 months) produce identical totals.
+      // 3. Same sessions with different durations (1, 3, 5, 12 months) produce identical totals.
       const quotesByMonth = await Promise.all(
         [1, 3, 5, 12].map((months) =>
           agent
             .post('/api/v1/receipts/quote')
             .set(CSRF)
-            .send({ items: [ptItem(5, months)] })
+            .send({ items: [ptItem(rahul.id, 10, months)] })
             .expect(200),
         ),
       );
       expect(quotesByMonth.map((r) => Number(r.body.total))).toEqual([
-        1500, 1500, 1500, 1500,
+        8000, 8000, 8000, 8000,
       ]);
       expect(new Set(quotesByMonth.map((r) => r.body.quoteHash)).size).toBe(4);
+      expect(quotesByMonth[1].body.lines[0]).toMatchObject({
+        ptStaffId: rahul.id,
+        ptStaffName: 'Rahul',
+        ptRatePerSection: '800',
+        ptSections: 10,
+        ptDurationMonths: 3,
+      });
 
-      // Boundary sessions: 1 session and 100 sessions.
+      // Boundary sessions: 1 session and 100 sessions (Arun ₹500).
       const q1 = await agent
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [ptItem(1, 1)] })
+        .send({ items: [ptItem(arun.id, 1, 1)] })
         .expect(200);
-      expect(Number(q1.body.total)).toBe(300);
+      expect(Number(q1.body.total)).toBe(500);
       const q100 = await agent
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [ptItem(100, 12)] })
+        .send({ items: [ptItem(arun.id, 100, 12)] })
         .expect(200);
-      expect(Number(q100.body.total)).toBe(30000);
+      expect(Number(q100.body.total)).toBe(50000);
 
-      // 5. PT-only receipt without member (walk-in) succeeds for Staff & Admin.
+      // 4. PT-only receipt without member (walk-in) succeeds for Staff & Admin.
       const staffPtRes = await staff
         .post('/api/v1/receipts')
         .set(CSRF)
         .set('Idempotency-Key', key())
         .send({
-          items: [ptItem(5, 3)],
+          items: [ptItem(rahul.id, 10, 3)],
           paymentMethod: 'CASH',
           quoteHash: quotesByMonth[1].body.quoteHash,
         })
@@ -1756,37 +1797,27 @@ describe('Billing (e2e)', () => {
         membershipStart: null,
         membershipEnd: null,
         membershipType: 'Personal Training',
-        total: '1500',
+        total: '8000',
       });
       expect(staffPtRes.body.items[0]).toMatchObject({
         catalogueItemId: null,
         name: 'Personal Training',
-        ptSections: 5,
+        ptStaffId: rahul.id,
+        ptStaffName: 'Rahul',
+        ptSections: 10,
         ptDurationMonths: 3,
-        ptRatePerSection: '300',
-        unitPrice: '1500',
-        amount: '1500',
+        ptRatePerSection: '800',
+        unitPrice: '8000',
+        amount: '8000',
       });
       expect(await prisma.member.count()).toBe(beforeMembers);
       expect(await prisma.membershipHistory.count()).toBe(beforeHistory);
 
-      // PT-only with 1 session (1 month) and 100 sessions (12 months) without member.
-      const pt1 = await issue({
-        items: [ptItem(1, 1)],
-        paymentMethod: 'CASH',
-      }).expect(201);
-      expect(Number(pt1.body.total)).toBe(300);
-      const pt100 = await issue({
-        items: [ptItem(100, 12)],
-        paymentMethod: 'CASH',
-      }).expect(201);
-      expect(Number(pt100.body.total)).toBe(30000);
-
-      // PDF export works for walk-in PT-only receipt.
+      // PDF export works for walk-in PT-only receipt with PT Staff snapshot.
       const ptPdf = await pdf(staffPtRes.body.id, 'thermal');
       expect((ptPdf.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
 
-      // 6. Membership-only, product-only, and PT+product WITHOUT member remain rejected (400).
+      // 5. Membership-only, product-only, and PT+product WITHOUT member remain rejected (400).
       await issue({
         items: [{ catalogueItemId: monthly.id, quantity: 1 }],
         paymentMethod: 'CASH',
@@ -1796,11 +1827,11 @@ describe('Billing (e2e)', () => {
         paymentMethod: 'CASH',
       }).expect(400);
       await issue({
-        items: [ptItem(5, 3), { catalogueItemId: towel.id, quantity: 1 }],
+        items: [ptItem(rahul.id, 5, 3), { catalogueItemId: towel.id, quantity: 1 }],
         paymentMethod: 'CASH',
       }).expect(400);
 
-      // 7. Staff ownership & admin dashboard/history compatibility on PT-only walk-in receipt.
+      // 6. Staff ownership & admin dashboard/history compatibility on PT-only walk-in receipt.
       await otherStaff.get(`/api/v1/receipts/${staffPtRes.body.id}`).expect(403);
       await otherStaff
         .delete(`/api/v1/receipts/${staffPtRes.body.id}`)
@@ -1813,34 +1844,77 @@ describe('Billing (e2e)', () => {
         .send({ reason: 'Staff cannot delete' })
         .expect(403);
 
-      const staffHist = await staff.get('/api/v1/receipts').expect(200);
-      expect(staffHist.body.data.map((r: { id: string }) => r.id)).toContain(
-        staffPtRes.body.id,
-      );
-      const staffDash = await staff.get('/api/v1/staff/dashboard').expect(200);
-      expect(staffDash.body.today.receiptCount).toBeGreaterThanOrEqual(1);
-      const adminHist = await agent
-        .get('/api/v1/admin/receipts')
-        .query({ q: 'Walk-in Customer' })
-        .expect(200);
-      expect(adminHist.body.data.map((r: { id: string }) => r.id)).toContain(
-        staffPtRes.body.id,
-      );
-
-      // Staff can reissue own PT-only walk-in receipt; other staff blocked.
-      const qReissue = await staff
+      // 7. Quote race safety: rate change between Quote and Save returns 409 with fresh quote.
+      const staleQuote = await agent
         .post('/api/v1/receipts/quote')
         .set(CSRF)
-        .send({ items: [ptItem(6, 2)] })
+        .send({ items: [ptItem(rahul.id, 4, 2)] })
+        .expect(200);
+      await agent
+        .patch(`/api/v1/admin/staff/${rahul.id}`)
+        .set(CSRF)
+        .send({ fullName: 'Rahul Sharma', ptRatePerSession: '1000' })
+        .expect(200);
+      const conflictRes = await agent
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', key())
+        .send({
+          items: [ptItem(rahul.id, 4, 2)],
+          paymentMethod: 'CASH',
+          quoteHash: staleQuote.body.quoteHash,
+        })
+        .expect(409);
+      expect(Number(conflictRes.body.quote.total)).toBe(4000);
+      expect(conflictRes.body.quote.lines[0].ptStaffName).toBe('Rahul Sharma');
+
+      // New receipt uses updated name and rate; old receipt retains original snapshot ('Rahul', ₹800, ₹8,000).
+      const newRateReceipt = await issue({
+        items: [ptItem(rahul.id, 4, 2)],
+        paymentMethod: 'CASH',
+      }).expect(201);
+      expect(newRateReceipt.body.items[0]).toMatchObject({
+        ptStaffId: rahul.id,
+        ptStaffName: 'Rahul Sharma',
+        ptRatePerSection: '1000',
+        amount: '4000',
+      });
+      const oldPtAgain = await agent.get(`/api/v1/receipts/${staffPtRes.body.id}`).expect(200);
+      expect(oldPtAgain.body.items[0]).toMatchObject({
+        ptStaffId: rahul.id,
+        ptStaffName: 'Rahul',
+        ptRatePerSection: '800',
+        amount: '8000',
+      });
+
+      // 8. Disabling Rahul from PT keeps his account active and historical receipts intact,
+      //    blocks new receipts / stale reissue with Rahul, and requires selecting Arun on reissue.
+      await agent
+        .patch(`/api/v1/admin/staff/${rahul.id}`)
+        .set(CSRF)
+        .send({ ptEnabled: false })
+        .expect(200);
+      expect((await staff.get(`/api/v1/receipts/${staffPtRes.body.id}`).expect(200)).body.items[0].ptStaffName).toBe('Rahul');
+      await staff
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(rahul.id, 6, 2)] })
+        .expect(400);
+
+      // Reissue by another staff blocked (403); reissue by owner with Arun succeeds (₹500 × 6 = ₹3,000).
+      const qArunReissue = await staff
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items: [ptItem(arun.id, 6, 2)] })
         .expect(200);
       await otherStaff
         .post(`/api/v1/receipts/${staffPtRes.body.id}/reissue`)
         .set(CSRF)
         .set('Idempotency-Key', key())
         .send({
-          items: [ptItem(6, 2)],
+          items: [ptItem(arun.id, 6, 2)],
           paymentMethod: 'CASH',
-          quoteHash: qReissue.body.quoteHash,
+          quoteHash: qArunReissue.body.quoteHash,
           reason: 'Cross staff attempt',
         })
         .expect(403);
@@ -1849,35 +1923,30 @@ describe('Billing (e2e)', () => {
         .set(CSRF)
         .set('Idempotency-Key', key())
         .send({
-          items: [ptItem(6, 2)],
+          items: [ptItem(arun.id, 6, 2)],
           paymentMethod: 'CASH',
-          quoteHash: qReissue.body.quoteHash,
-          reason: 'Changed to 6 sessions',
+          quoteHash: qArunReissue.body.quoteHash,
+          reason: 'Switched to Arun',
         })
         .expect(201);
       expect(reissuedPt.body.memberId).toBeNull();
       expect(reissuedPt.body.memberName).toBe('Walk-in Customer');
-      expect(Number(reissuedPt.body.total)).toBe(1800);
-      expect(await prisma.membershipHistory.count()).toBe(beforeHistory);
+      expect(reissuedPt.body.items[0]).toMatchObject({
+        ptStaffId: arun.id,
+        ptStaffName: 'Arun',
+        ptRatePerSection: '500',
+        amount: '3000',
+      });
+      // Original voided receipt keeps original Rahul snapshot.
+      const voidedOrig = await agent.get(`/api/v1/receipts/${staffPtRes.body.id}`).expect(200);
+      expect(voidedOrig.body.status).toBe('VOID');
+      expect(voidedOrig.body.items[0]).toMatchObject({
+        ptStaffName: 'Rahul',
+        ptRatePerSection: '800',
+        amount: '8000',
+      });
 
-      // 8. Admin changes PT rate (₹300 -> ₹450): new receipt uses ₹450, old keeps ₹300.
-      await agent
-        .put('/api/v1/settings/personal-training')
-        .set(CSRF)
-        .send({ ptEnabled: true, ptRatePerSession: '450' })
-        .expect(200);
-      const newRateReceipt = await issue({
-        items: [ptItem(5, 3)],
-        paymentMethod: 'CASH',
-      }).expect(201);
-      expect(Number(newRateReceipt.body.total)).toBe(2250);
-      expect(Number(newRateReceipt.body.items[0].ptRatePerSection)).toBe(450);
-
-      const oldPtAgain = await agent.get(`/api/v1/receipts/${pt1.body.id}`).expect(200);
-      expect(Number(oldPtAgain.body.total)).toBe(300);
-      expect(Number(oldPtAgain.body.items[0].ptRatePerSection)).toBe(300);
-
-      // 9. Membership + PT combined receipt (with member) keeps PT duration informational only.
+      // 9. Membership + PT combined receipt keeps PT duration informational only.
       const memberForCombo = (
         await agent
           .post('/api/v1/members')
@@ -1902,11 +1971,11 @@ describe('Billing (e2e)', () => {
         memberName: memberForCombo.name,
         items: [
           { catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 },
-          ptItem(4, 12),
+          ptItem(arun.id, 4, 12),
         ],
         paymentMethod: 'CASH',
       }).expect(201);
-      expect(Number(combo.body.total)).toBe(4000 + 4 * 450);
+      expect(Number(combo.body.total)).toBe(4000 + 4 * 500);
       const comboDays = Math.round(
         (new Date(combo.body.membershipEnd).getTime() -
           new Date(combo.body.membershipStart).getTime()) /
@@ -1917,7 +1986,7 @@ describe('Billing (e2e)', () => {
 
       // Reissuing membership+PT receipt as walk-in PT-only cancels original period & clears snapshot.
       const convertedToWalkIn = await reissue(combo.body.id, {
-        items: [ptItem(4, 12)],
+        items: [ptItem(arun.id, 4, 12)],
         paymentMethod: 'CASH',
         reason: 'Switched to walk-in PT only',
       }).expect(201);
@@ -1929,7 +1998,12 @@ describe('Billing (e2e)', () => {
       expect(clearedMember.membershipPlanId).toBeNull();
       expect(clearedMember.membershipExpiryDate).toBeNull();
 
-      // 10. Admin hard-deletes a PT-only walk-in receipt safely with audit log.
+      // 10. Deleting Rahul directly in DB is blocked by ON DELETE RESTRICT while receipts reference him.
+      await expect(
+        prisma.adminUser.delete({ where: { id: rahul.id } }),
+      ).rejects.toThrow();
+
+      // 11. Admin hard-deletes a PT-only walk-in receipt safely; staff account remains intact.
       const dashBeforeDel = (await agent.get('/api/v1/admin/dashboard').expect(200)).body
         .totalReceipts as number;
       await agent
@@ -1940,20 +2014,15 @@ describe('Billing (e2e)', () => {
       const dashAfterDel = (await agent.get('/api/v1/admin/dashboard').expect(200)).body
         .totalReceipts as number;
       expect(dashAfterDel).toBe(dashBeforeDel - 1);
+      expect(await prisma.adminUser.findUnique({ where: { id: rahul.id } })).not.toBeNull();
       const delAudit = await prisma.auditLog.findMany({
         where: { action: 'RECEIPT_DELETED', targetId: newRateReceipt.body.id },
       });
       expect(delAudit).toHaveLength(1);
 
-      // Audit log captured PT settings updates.
-      const ptAudit = await prisma.auditLog.findMany({
-        where: { action: 'PT_SETTINGS_UPDATED' },
-      });
-      expect(ptAudit.length).toBeGreaterThanOrEqual(2);
-
-      // Disable PT cleanly so sibling suites remain unaffected.
+      // Disable Arun cleanly so sibling suites remain unaffected.
       await agent
-        .put('/api/v1/settings/personal-training')
+        .patch(`/api/v1/admin/staff/${arun.id}`)
         .set(CSRF)
         .send({ ptEnabled: false })
         .expect(200);

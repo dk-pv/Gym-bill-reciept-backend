@@ -414,6 +414,9 @@ function receiptBlocks(
     );
     const sublines: Block[] = [];
     if (item.ptSections && item.ptDurationMonths && item.ptRatePerSection) {
+      if (item.ptStaffName) {
+        sublines.push(k.text(`PT Staff: ${item.ptStaffName}`, 'left', 0.9));
+      }
       sublines.push(
         k.text(`Sessions: ${item.ptSections}`, 'left', 0.9),
         k.text(

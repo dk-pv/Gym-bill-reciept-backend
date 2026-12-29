@@ -351,10 +351,66 @@ describe('receipt PDF layout', () => {
     expectClean(pages);
     const lines = texts(pages[0]).map((t) => t.text);
     expect(lines).toContain('PERSONAL TRAINING');
+    expect(lines.some((l) => l.startsWith('PT Staff:'))).toBe(false);
     expect(lines).toContain('Sessions: 10');
     expect(lines).toContain('Duration: 2 Months');
     expect(lines).toContain('Rate per Session: ₹650');
     expect(lines).toContain('Total: ₹6,500');
+  });
+
+  it('prints PT Staff snapshot cleanly on thermal and A4 receipts including long names', async () => {
+    const ptWithStaff = receipt({
+      memberName: 'Walk-in Customer',
+      memberCode: null,
+      membershipType: 'Personal Training',
+      membershipEnd: null,
+      items: [
+        {
+          ...item(1, 'Personal Training', '8000', 1),
+          ptSections: 10,
+          ptDurationMonths: 3,
+          ptRatePerSection: D('800'),
+          ptStaffName: 'Rahul',
+        },
+      ],
+      subtotal: D('8000'),
+      taxableAmount: D('8000'),
+      total: D('8000'),
+      amountReceived: D('8000'),
+      changeDue: D('0'),
+    });
+    const thermalPages = layoutReceipt(ptWithStaff, 'thermal');
+    expect(thermalPages).toHaveLength(1);
+    expectClean(thermalPages);
+    const lines = texts(thermalPages[0]).map((t) => t.text);
+    expect(lines).toContain('PT Staff: Rahul');
+    expect(lines).toContain('Sessions: 10');
+    expect(lines).toContain('Duration: 3 Months');
+    expect(lines).toContain('Rate per Session: ₹800');
+    expect(lines).toContain('Total: ₹8,000');
+
+    const longNameReceipt = receipt({
+      paperWidthMm: 80,
+      items: [
+        {
+          ...item(1, 'Personal Training', '8000', 1),
+          ptSections: 10,
+          ptDurationMonths: 3,
+          ptRatePerSection: D('800'),
+          ptStaffName: 'Subramaniam Venkataraghavan Krishnamurthy Senior PT',
+        },
+      ],
+      subtotal: D('8000'),
+      taxableAmount: D('8000'),
+      total: D('8000'),
+    });
+    const longThermal = layoutReceipt(longNameReceipt, 'thermal');
+    expect(longThermal).toHaveLength(1);
+    expectClean(longThermal);
+    const longA4 = layoutReceipt(longNameReceipt, 'a4');
+    expectClean(longA4);
+    const pdf = await renderReceiptPdf(ptWithStaff, 'thermal');
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
   });
 
   it('prints Walk-in Customer without member ID or membership expiry for PT-only receipts', () => {

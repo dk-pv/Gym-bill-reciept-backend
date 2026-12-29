@@ -94,14 +94,17 @@ model AdminUser {
   email           String?        @unique @db.VarChar(160)
   mobile          String?        @db.VarChar(20)
   passwordHash    String         @map("password_hash") @db.VarChar(255)
-  role            AdminRole      @default(ADMIN)
-  active          Boolean        @default(true)
-  lastLoginAt     DateTime?      @map("last_login_at") @db.Timestamptz(3)
-  createdAt       DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt       DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
-  sessions        AdminSession[]
-  createdReceipts Receipt[]      @relation("CreatedByAdmin")
-  auditLogs       AuditLog[]     @relation("AuditActor")
+  role             AdminRole      @default(ADMIN)
+  active           Boolean        @default(true)
+  ptEnabled        Boolean        @default(false) @map("pt_enabled")
+  ptRatePerSession Decimal        @default(0) @map("pt_rate_per_session") @db.Decimal(12, 2)
+  lastLoginAt      DateTime?      @map("last_login_at") @db.Timestamptz(3)
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  sessions         AdminSession[]
+  createdReceipts  Receipt[]      @relation("CreatedByAdmin")
+  auditLogs        AuditLog[]     @relation("AuditActor")
+  ptReceiptItems   ReceiptItem[]  @relation("PtStaffReceiptItem")
 
   @@map("admins")
 }
@@ -416,6 +419,9 @@ model ReceiptItem {
   ptSections       Int?          @map("pt_sections")
   ptDurationMonths Int?          @map("pt_duration_months")
   ptRatePerSection Decimal?      @map("pt_rate_per_section") @db.Decimal(12, 2)
+  ptStaffId        String?       @map("pt_staff_id") @db.Uuid
+  ptStaff          AdminUser?    @relation("PtStaffReceiptItem", fields: [ptStaffId], references: [id], onDelete: Restrict)
+  ptStaffName      String?       @map("pt_staff_name") @db.VarChar(120)
   amount           Decimal       @db.Decimal(12, 2)
   discount        Decimal       @db.Decimal(12, 2)
   gstRate         Decimal       @map("gst_rate") @db.Decimal(5, 2)
@@ -426,6 +432,7 @@ model ReceiptItem {
 
   @@unique([receiptId, lineNo])
   @@index([catalogueItemId])
+  @@index([ptStaffId])
   @@map("receipt_items")
 }
 

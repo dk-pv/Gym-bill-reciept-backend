@@ -867,4 +867,194 @@ describe('Admin & Staff RBAC, Staff Management, Creator Tracking & Audit (e2e)',
       await fresh.close();
     }
   });
+
+  it('manages per-staff PT settings securely with RBAC, validation, DB constraints, minimal billing endpoint, and audit logs', async () => {
+    const fresh = await createApp();
+    try {
+      const freshAdmin = await adminClient(fresh);
+      const anon = client(fresh);
+
+      // 1. Unauthenticated callers blocked from billing PT staff endpoint.
+      await anon.get('/api/v1/billing/pt-staff').expect(401);
+
+      // 2. Reject invalid PT configuration on create.
+      await freshAdmin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'PT Missing Rate',
+          email: 'pt.missing@test.local',
+          password: 'PtPassword123!',
+          confirmPassword: 'PtPassword123!',
+          ptEnabled: true,
+        })
+        .expect(400);
+      await freshAdmin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'PT Zero Rate',
+          email: 'pt.zero@test.local',
+          password: 'PtPassword123!',
+          confirmPassword: 'PtPassword123!',
+          ptEnabled: true,
+          ptRatePerSession: '0',
+        })
+        .expect(400);
+      await freshAdmin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'PT Negative Rate',
+          email: 'pt.neg@test.local',
+          password: 'PtPassword123!',
+          confirmPassword: 'PtPassword123!',
+          ptEnabled: true,
+          ptRatePerSession: '-500',
+        })
+        .expect(400);
+      await freshAdmin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'PT Bad Char 🏋️',
+          email: 'pt.emoji@test.local',
+          password: 'PtPassword123!',
+          confirmPassword: 'PtPassword123!',
+          ptEnabled: true,
+          ptRatePerSession: '500',
+        })
+        .expect(400);
+
+      // 3. Create non-PT staff and PT-enabled staff.
+      const regularRes = await freshAdmin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'Front Desk Regular',
+          email: 'regular.desk@test.local',
+          password: 'RegularPassword123!',
+          confirmPassword: 'RegularPassword123!',
+          active: true,
+        })
+        .expect(201);
+      expect(regularRes.body.ptEnabled).toBe(false);
+      expect(Number(regularRes.body.ptRatePerSession)).toBe(0);
+
+      const trainerRes = await freshAdmin
+        .post('/api/v1/admin/staff')
+        .set(CSRF)
+        .send({
+          fullName: 'Rahul PT',
+          email: 'rahul.pt@test.local',
+          mobile: '+91 9876500123',
+          password: 'RahulPassword123!',
+          confirmPassword: 'RahulPassword123!',
+          active: true,
+          ptEnabled: true,
+          ptRatePerSession: '800',
+        })
+        .expect(201);
+      expect(trainerRes.body.ptEnabled).toBe(true);
+      expect(Number(trainerRes.body.ptRatePerSession)).toBe(800);
+
+      // 4. ADMIN accounts cannot be enabled for PT (API forbids extra fields; DB constraint enforces role = 'STAFF').
+      const adminRow = await prisma.adminUser.findFirstOrThrow({
+        where: { email: TEST_ADMIN.email },
+      });
+      await freshAdmin
+        .patch(`/api/v1/admin/admins/${adminRow.id}`)
+        .set(CSRF)
+        .send({ ptEnabled: true, ptRatePerSession: '500' })
+        .expect(400);
+      await expect(
+        prisma.adminUser.update({
+          where: { id: adminRow.id },
+          data: { ptEnabled: true, ptRatePerSession: '500' },
+        }),
+      ).rejects.toThrow();
+
+      // 5. STAFF can read minimal PT dropdown list (zero PII) but cannot modify PT settings.
+      const staffClient = client(fresh);
+      await staffClient
+        .post('/api/v1/auth/login')
+        .set(CSRF)
+        .send({ email: 'regular.desk@test.local', password: 'RegularPassword123!' })
+        .expect(200);
+
+      await staffClient
+        .patch(`/api/v1/admin/staff/${trainerRes.body.id}`)
+        .set(CSRF)
+        .send({ ptRatePerSession: '100' })
+        .expect(403);
+      await staffClient
+        .patch(`/api/v1/admin/staff/${regularRes.body.id}`)
+        .set(CSRF)
+        .send({ ptEnabled: true, ptRatePerSession: '999' })
+        .expect(403);
+
+      const billingList = await staffClient.get('/api/v1/billing/pt-staff').expect(200);
+      expect(billingList.body).toHaveLength(1);
+      expect(billingList.body[0]).toMatchObject({
+        id: trainerRes.body.id,
+        fullName: 'Rahul PT',
+      });
+      expect(Number(billingList.body[0].ptRatePerSession)).toBe(800);
+      expect(Object.keys(billingList.body[0]).sort()).toEqual([
+        'fullName',
+        'id',
+        'ptRatePerSession',
+      ]);
+
+      // 6. Admin updates rate, rejects bad rename while PT enabled, then disables PT without deactivating staff.
+      await freshAdmin
+        .patch(`/api/v1/admin/staff/${trainerRes.body.id}`)
+        .set(CSRF)
+        .send({ fullName: 'Rahul 🏋️' })
+        .expect(400);
+      await freshAdmin
+        .patch(`/api/v1/admin/staff/${trainerRes.body.id}`)
+        .set(CSRF)
+        .send({ ptRatePerSession: '950' })
+        .expect(200);
+      const afterRate = await staffClient.get('/api/v1/billing/pt-staff').expect(200);
+      expect(Number(afterRate.body[0].ptRatePerSession)).toBe(950);
+
+      const disabledPt = await freshAdmin
+        .patch(`/api/v1/admin/staff/${trainerRes.body.id}`)
+        .set(CSRF)
+        .send({ ptEnabled: false })
+        .expect(200);
+      expect(disabledPt.body.ptEnabled).toBe(false);
+      expect(disabledPt.body.active).toBe(true);
+      expect(Number(disabledPt.body.ptRatePerSession)).toBe(950);
+
+      const afterDisable = await staffClient.get('/api/v1/billing/pt-staff').expect(200);
+      expect(afterDisable.body).toEqual([]);
+
+      // Re-enable PT then deactivate account -> hidden from dropdown immediately; reactivate restores it.
+      await freshAdmin
+        .patch(`/api/v1/admin/staff/${trainerRes.body.id}`)
+        .set(CSRF)
+        .send({ ptEnabled: true })
+        .expect(200);
+      await freshAdmin
+        .post(`/api/v1/admin/staff/${trainerRes.body.id}/deactivate`)
+        .set(CSRF)
+        .expect(200);
+      expect((await staffClient.get('/api/v1/billing/pt-staff').expect(200)).body).toEqual([]);
+      await freshAdmin
+        .post(`/api/v1/admin/staff/${trainerRes.body.id}/activate`)
+        .set(CSRF)
+        .expect(200);
+      expect((await staffClient.get('/api/v1/billing/pt-staff').expect(200)).body).toHaveLength(1);
+
+      // 7. Audit logs capture STAFF_PT_UPDATED without leaking passwords.
+      const audit = await freshAdmin.get('/api/v1/admin/audit?action=STAFF_PT_UPDATED&pageSize=20').expect(200);
+      expect(audit.body.data.length).toBeGreaterThanOrEqual(3);
+      expect(JSON.stringify(audit.body)).not.toContain('RahulPassword123!');
+    } finally {
+      await fresh.close();
+    }
+  });
 });

@@ -60,6 +60,10 @@ export class ReceiptLineDto {
     message: 'unitPrice must be an amount like "3500" or "3500.00"',
   })
   unitPrice?: string;
+  /** Required for independent Personal Training: UUID of an active PT-enabled STAFF account. */
+  @IsOptional()
+  @IsUUID('all', { message: 'Please select a PT staff member.' })
+  ptStaffId?: string;
   /** Required for Personal Training (VARIABLE-priced plans): number of sections. */
   @IsOptional()
   @IsInt()

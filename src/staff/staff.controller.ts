@@ -16,6 +16,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { Transform, Type } from 'class-transformer';
 import {
   IsBoolean,
@@ -32,6 +33,7 @@ import {
 import { AuditService } from '../audit/audit.module.js';
 import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
 import { AuthService } from '../auth/auth.service.js';
+import { Decimal, MONEY_PATTERN } from '../common/money.js';
 import {
   STRONG_PASSWORD_MESSAGE,
   STRONG_PASSWORD_PATTERN,
@@ -41,6 +43,7 @@ import {
   normalizeInternationalPhone,
 } from '../common/phone.js';
 import { isPrismaError, PrismaService } from '../database/prisma.service.js';
+import { receiptTextProblem } from '../receipts/receipt-fonts.js';
 import { AdminsController, AdminsService } from './admins.controller.js';
 
 const trimLower = () =>
@@ -88,6 +91,14 @@ class CreateStaffDto {
   confirmPassword: string;
 
   @IsOptional() @IsBoolean() active?: boolean;
+
+  @IsOptional() @IsBoolean() ptEnabled?: boolean;
+
+  @IsOptional()
+  @Matches(MONEY_PATTERN, {
+    message: 'ptRatePerSession must be an amount like "500" or "500.00"',
+  })
+  ptRatePerSession?: string;
 }
 
 /** No role, username, or password field allowed here — prevents privilege escalation. */
@@ -111,6 +122,14 @@ class UpdateStaffDto {
   @emptyToNull()
   @IsInternationalPhone('Please enter a valid mobile number.')
   mobile?: string | null;
+
+  @IsOptional() @IsBoolean() ptEnabled?: boolean;
+
+  @IsOptional()
+  @Matches(MONEY_PATTERN, {
+    message: 'ptRatePerSession must be an amount like "500" or "500.00"',
+  })
+  ptRatePerSession?: string;
 }
 
 class ResetStaffPasswordDto {
@@ -130,11 +149,53 @@ const STAFF_SELECT = {
   mobile: true,
   role: true,
   active: true,
+  ptEnabled: true,
+  ptRatePerSession: true,
   lastLoginAt: true,
   createdAt: true,
   updatedAt: true,
   _count: { select: { createdReceipts: true } },
 } as const;
+
+function validateStaffPtSettings(
+  dto: { ptEnabled?: boolean | null; ptRatePerSession?: string | null },
+  fullName: string,
+  existing?: { ptEnabled: boolean; ptRatePerSession: Decimal },
+) {
+  if (dto.ptEnabled === null) {
+    throw new BadRequestException('ptEnabled cannot be null.');
+  }
+  if (dto.ptRatePerSession === null) {
+    throw new BadRequestException('ptRatePerSession cannot be null.');
+  }
+  const nextPtEnabled = dto.ptEnabled ?? existing?.ptEnabled ?? false;
+  const nextPtRate =
+    dto.ptRatePerSession !== undefined
+      ? dto.ptRatePerSession
+      : (existing?.ptRatePerSession.toString() ?? '0');
+  if (
+    dto.ptRatePerSession !== undefined &&
+    Number(dto.ptRatePerSession) <= 0
+  ) {
+    throw new BadRequestException(
+      'PT rate per session must be greater than 0.',
+    );
+  }
+  if (nextPtEnabled && Number(nextPtRate) <= 0) {
+    throw new BadRequestException(
+      'Enter a PT rate per session before enabling Personal Training.',
+    );
+  }
+  if (nextPtEnabled) {
+    const problem = receiptTextProblem(fullName);
+    if (problem) {
+      throw new BadRequestException(
+        `Staff name ${problem} (required when enabled for Personal Training).`,
+      );
+    }
+  }
+  return { nextPtEnabled, nextPtRate };
+}
 
 @Injectable()
 export class StaffService {
@@ -239,6 +300,30 @@ export class StaffService {
     };
   }
 
+  async listPtEnabledForBilling() {
+    const rows = await this.prisma.withRetry(() =>
+      this.prisma.adminUser.findMany({
+        where: {
+          role: 'STAFF',
+          active: true,
+          ptEnabled: true,
+          ptRatePerSession: { gt: 0 },
+        },
+        orderBy: [{ fullName: 'asc' }, { email: 'asc' }],
+        select: {
+          id: true,
+          fullName: true,
+          ptRatePerSession: true,
+        },
+      }),
+    );
+    return rows.map((u) => ({
+      id: u.id,
+      fullName: u.fullName?.trim() || 'PT Staff',
+      ptRatePerSession: u.ptRatePerSession,
+    }));
+  }
+
   async create(dto: CreateStaffDto, actor: NonNullable<AuthenticatedRequest['admin']>) {
     if (dto.password !== dto.confirmPassword) {
       throw new BadRequestException('Passwords do not match.');
@@ -246,6 +331,7 @@ export class StaffService {
     const email = dto.email.trim().toLowerCase();
     const fullName = dto.fullName.trim();
     const mobile = dto.mobile ? normalizeInternationalPhone(dto.mobile) : null;
+    const { nextPtEnabled, nextPtRate } = validateStaffPtSettings(dto, fullName);
     const passwordHash = await this.auth.hashPassword(dto.password);
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -266,6 +352,8 @@ export class StaffService {
             passwordHash,
             role: 'STAFF',
             active: dto.active ?? true,
+            ptEnabled: nextPtEnabled,
+            ptRatePerSession: nextPtRate,
           },
           select: STAFF_SELECT,
         });
@@ -276,6 +364,12 @@ export class StaffService {
             targetType: 'staff',
             targetId: created.id,
             summary: `Created staff account "${created.email ?? fullName}" (${fullName})`,
+            metadata: {
+              ptEnabled: created.ptEnabled,
+              ...(created.ptEnabled
+                ? { ptRatePerSession: created.ptRatePerSession.toString() }
+                : {}),
+            },
           },
           tx,
         );
@@ -301,13 +395,25 @@ export class StaffService {
     dto: UpdateStaffDto,
     actor: NonNullable<AuthenticatedRequest['admin']>,
   ) {
-    const existing = await this.prisma.adminUser.findFirst({
-      where: { id, role: 'STAFF' },
-    });
-    if (!existing) throw new NotFoundException('Staff account not found');
-
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.adminUser.findFirst({
+          where: { id, role: 'STAFF' },
+        });
+        if (!existing) throw new NotFoundException('Staff account not found');
+
+        const nextFullName =
+          dto.fullName !== undefined
+            ? dto.fullName.trim()
+            : (existing.fullName ?? '').trim();
+        const { nextPtEnabled, nextPtRate } = validateStaffPtSettings(
+          dto,
+          nextFullName,
+          {
+            ptEnabled: existing.ptEnabled,
+            ptRatePerSession: existing.ptRatePerSession,
+          },
+        );
         const nextEmail =
           dto.email !== undefined ? dto.email.trim().toLowerCase() : undefined;
         if (nextEmail !== undefined) {
@@ -324,33 +430,71 @@ export class StaffService {
             );
           }
         }
+        const nextMobile =
+          dto.mobile !== undefined
+            ? dto.mobile
+              ? normalizeInternationalPhone(dto.mobile)
+              : null
+            : undefined;
+        const profileChanged =
+          (dto.fullName !== undefined && nextFullName !== existing.fullName) ||
+          (nextEmail !== undefined && nextEmail !== existing.email) ||
+          (nextMobile !== undefined && nextMobile !== existing.mobile);
+        const ptChanged =
+          nextPtEnabled !== existing.ptEnabled ||
+          new Decimal(nextPtRate).comparedTo(existing.ptRatePerSession) !== 0;
+
         const updated = await tx.adminUser.update({
           where: { id },
           data: {
-            ...(dto.fullName !== undefined
-              ? { fullName: dto.fullName.trim() }
-              : {}),
+            ...(dto.fullName !== undefined ? { fullName: nextFullName } : {}),
             ...(nextEmail !== undefined ? { email: nextEmail } : {}),
-            ...(dto.mobile !== undefined
-              ? {
-                  mobile: dto.mobile
-                    ? normalizeInternationalPhone(dto.mobile)
-                    : null,
-                }
+            ...(nextMobile !== undefined ? { mobile: nextMobile } : {}),
+            ...(dto.ptEnabled !== undefined ? { ptEnabled: nextPtEnabled } : {}),
+            ...(dto.ptRatePerSession !== undefined
+              ? { ptRatePerSession: nextPtRate }
               : {}),
           },
           select: STAFF_SELECT,
         });
-        await this.audit.record(
-          {
-            actor,
-            action: 'STAFF_UPDATED',
-            targetType: 'staff',
-            targetId: updated.id,
-            summary: `Updated staff account "${updated.email ?? updated.fullName ?? updated.id}"`,
-          },
-          tx,
-        );
+        const label = updated.email ?? updated.fullName ?? updated.id;
+        if (profileChanged || !ptChanged) {
+          await this.audit.record(
+            {
+              actor,
+              action: 'STAFF_UPDATED',
+              targetType: 'staff',
+              targetId: updated.id,
+              summary: `Updated staff account "${label}"`,
+            },
+            tx,
+          );
+        }
+        if (ptChanged) {
+          const prevRate = existing.ptRatePerSession.toString();
+          const newRate = updated.ptRatePerSession.toString();
+          const summary = !updated.ptEnabled
+            ? `Disabled PT for staff "${label}"`
+            : !existing.ptEnabled
+              ? `Enabled PT for staff "${label}" (₹${newRate}/session)`
+              : `Updated PT rate for staff "${label}" (₹${prevRate} → ₹${newRate}/session)`;
+          await this.audit.record(
+            {
+              actor,
+              action: 'STAFF_PT_UPDATED',
+              targetType: 'staff',
+              targetId: updated.id,
+              summary,
+              metadata: {
+                previousPtEnabled: existing.ptEnabled,
+                ptEnabled: updated.ptEnabled,
+                previousPtRatePerSession: prevRate,
+                ptRatePerSession: newRate,
+              },
+            },
+            tx,
+          );
+        }
         const { _count, ...rest } = updated;
         return {
           ...rest,
@@ -511,8 +655,22 @@ export class StaffController {
   }
 }
 
+@ApiTags('staff')
+@Controller('billing/pt-staff')
+@Roles('ADMIN', 'STAFF')
+export class BillingPtStaffController {
+  constructor(private readonly staff: StaffService) {}
+
+  /** Minimal read-only list of active PT-enabled STAFF accounts for Receipt Maker. */
+  @Get()
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
+  list() {
+    return this.staff.listPtEnabledForBilling();
+  }
+}
+
 @Module({
-  controllers: [StaffController, AdminsController],
+  controllers: [StaffController, BillingPtStaffController, AdminsController],
   providers: [StaffService, AdminsService],
 })
 export class StaffModule {}

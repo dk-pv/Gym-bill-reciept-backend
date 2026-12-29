@@ -181,6 +181,8 @@ export class ReceiptsService {
         ptSections: lines[i].ptSections,
         ptDurationMonths: lines[i].ptDurationMonths,
         ptRatePerSection: lines[i].ptRatePerSection,
+        ptStaffId: lines[i].ptStaffId,
+        ptStaffName: lines[i].ptStaffName,
         ...l,
       })),
       gstApplied: settings.gstEnabled,
@@ -579,6 +581,8 @@ export class ReceiptsService {
                       ptSections,
                       ptDurationMonths,
                       ptRatePerSection,
+                      ptStaffId,
+                      ptStaffName,
                     },
                     i,
                   ) => ({
@@ -591,6 +595,8 @@ export class ReceiptsService {
                     ptSections,
                     ptDurationMonths,
                     ptRatePerSection,
+                    ptStaffId,
+                    ptStaffName,
                     ...calc.lines[i],
                   }),
                 ),
@@ -1168,6 +1174,29 @@ export class ReceiptsService {
         })
       : [];
     const byId = new Map(found.map((item) => [item.id, item]));
+    const ptStaffIds = [
+      ...new Set(
+        lines.flatMap((l) =>
+          l.itemType === 'PERSONAL_TRAINING' && l.ptStaffId
+            ? [l.ptStaffId]
+            : [],
+        ),
+      ),
+    ];
+    const ptStaffRows = ptStaffIds.length
+      ? await db.adminUser.findMany({
+          where: { id: { in: ptStaffIds } },
+          select: {
+            id: true,
+            fullName: true,
+            role: true,
+            active: true,
+            ptEnabled: true,
+            ptRatePerSession: true,
+          },
+        })
+      : [];
+    const ptStaffById = new Map(ptStaffRows.map((s) => [s.id, s]));
     const seenNonFixedPlanIds = new Set<string>();
     let seenIndependentPt = false;
     for (const line of lines) {
@@ -1211,15 +1240,35 @@ export class ReceiptsService {
             'Personal Training rate is set by Admin and cannot be modified.',
           );
         }
-        if (!settings.ptEnabled) {
+        if (!line.ptStaffId) {
+          throw new BadRequestException('Please select a PT staff member.');
+        }
+        const ptStaff = ptStaffById.get(line.ptStaffId);
+        if (!ptStaff || ptStaff.role !== 'STAFF') {
           throw new BadRequestException(
-            'Personal Training is currently disabled.',
+            'Selected PT staff member was not found.',
           );
         }
-        const ratePerSession = new Decimal(settings.ptRatePerSession);
+        if (!ptStaff.active) {
+          throw new BadRequestException(
+            'Selected PT staff member is inactive. Please select another PT staff member.',
+          );
+        }
+        if (!ptStaff.ptEnabled) {
+          throw new BadRequestException(
+            'Selected staff member is not enabled for Personal Training.',
+          );
+        }
+        const ratePerSession = new Decimal(ptStaff.ptRatePerSession);
         if (ratePerSession.lte(0)) {
           throw new BadRequestException(
-            'Personal Training rate is not configured.',
+            'Personal Training rate is not configured for the selected staff member.',
+          );
+        }
+        const ptStaffName = ptStaff.fullName?.trim();
+        if (!ptStaffName) {
+          throw new BadRequestException(
+            'Selected PT staff member is missing a display name.',
           );
         }
         if (line.ptSections === undefined) {
@@ -1252,6 +1301,8 @@ export class ReceiptsService {
           ptSections: line.ptSections,
           ptDurationMonths: line.ptDurationMonths,
           ptRatePerSection: ratePerSession,
+          ptStaffId: ptStaff.id as string | null,
+          ptStaffName: ptStaffName as string | null,
         };
       }
       if (!line.catalogueItemId) {
@@ -1260,11 +1311,12 @@ export class ReceiptsService {
           throw new BadRequestException('Enter an item description.');
         }
         if (
+          line.ptStaffId !== undefined ||
           line.ptSections !== undefined ||
           line.ptDurationMonths !== undefined
         ) {
           throw new BadRequestException(
-            'Sections and duration are only valid for Personal Training.',
+            'PT staff, sections, and duration are only valid for Personal Training.',
           );
         }
         if (line.unitPrice === undefined) {
@@ -1297,6 +1349,8 @@ export class ReceiptsService {
           ptSections: null as number | null,
           ptDurationMonths: null as number | null,
           ptRatePerSection: null as Decimal | null,
+          ptStaffId: null as string | null,
+          ptStaffName: null as string | null,
         };
       }
       if (line.customName !== undefined) {
@@ -1329,6 +1383,11 @@ export class ReceiptsService {
               : `Rate for "${item.name}" is set by Admin and cannot be modified.`,
           );
         }
+        if (line.ptStaffId !== undefined) {
+          throw new BadRequestException(
+            'PT staff can only be selected for Personal Training.',
+          );
+        }
         if (!settings.ptEnabled) {
           throw new BadRequestException(
             'Personal Training is currently disabled.',
@@ -1358,14 +1417,17 @@ export class ReceiptsService {
           ptSections: line.ptSections,
           ptDurationMonths: line.ptDurationMonths,
           ptRatePerSection: ratePerSection,
+          ptStaffId: null as string | null,
+          ptStaffName: null as string | null,
         };
       }
       if (
+        line.ptStaffId !== undefined ||
         line.ptSections !== undefined ||
         line.ptDurationMonths !== undefined
       ) {
         throw new BadRequestException(
-          'Sections and duration are only valid for Personal Training.',
+          'PT staff, sections, and duration are only valid for Personal Training.',
         );
       }
       if (
@@ -1391,6 +1453,8 @@ export class ReceiptsService {
         ptSections: null as number | null,
         ptDurationMonths: null as number | null,
         ptRatePerSection: null as Decimal | null,
+        ptStaffId: null as string | null,
+        ptStaffName: null as string | null,
       };
     });
   }
