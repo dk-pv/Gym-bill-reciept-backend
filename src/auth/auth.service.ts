@@ -62,6 +62,7 @@ const sameHash = (a: string, b: string) =>
 
 export const SESSION_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const SESSION_PRUNE_INTERVAL_MS = 60 * 60_000;
+const DEV_PERF_LOGS = process.env.NODE_ENV !== 'production';
 
 @Injectable()
 export class AuthService implements OnModuleInit, OnModuleDestroy {
@@ -256,24 +257,24 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       },
     });
     const label = admin.email ?? admin.id;
-    await Promise.all([
-      this.prisma.adminUser.update({
-        where: { id: admin.id },
-        data: { lastLoginAt: now },
-      }),
-      this.audit.record({
-        actorId: admin.id,
-        actorName: admin.fullName?.trim() || admin.email || null,
-        actorRole: admin.role,
-        action: 'LOGIN',
-        targetType: 'auth',
-        targetId: admin.id,
-        summary: `${admin.role} "${label}" signed in`,
-      }),
-    ]);
+    // Sequential on one warm socket avoids opening a second concurrent Neon TLS connection on cold login.
+    await this.prisma.adminUser.update({
+      where: { id: admin.id },
+      data: { lastLoginAt: now },
+    });
+    await this.audit.record({
+      actorId: admin.id,
+      actorName: admin.fullName?.trim() || admin.email || null,
+      actorRole: admin.role,
+      action: 'LOGIN',
+      targetType: 'auth',
+      targetId: admin.id,
+      summary: `${admin.role} "${label}" signed in`,
+    });
     this.maybePruneExpiredSessions(now);
     this.setSessionCookies(res, accessToken, refreshToken);
-    this.log.log(`${admin.role} "${label}" signed in`);
+    // Log only role and UUID — never email addresses or credentials.
+    this.log.log(`${admin.role} signed in (id=${admin.id})`);
     return {
       id: admin.id,
       fullName: admin.fullName ?? admin.email ?? 'User',
@@ -285,11 +286,17 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async refresh(refreshToken: string | undefined, res: Response) {
+  async refresh(
+    refreshToken: string | undefined,
+    res: Response,
+    requestId?: string,
+  ) {
+    const totalStart = performance.now();
     if (!refreshToken) {
       this.clearSessionCookies(res);
       throw new UnauthorizedException('Session expired');
     }
+    const verifyStart = performance.now();
     let payload: RefreshTokenPayload;
     try {
       const decoded = jwt.verify(refreshToken, this.config.jwtRefreshSecret, {
@@ -309,12 +316,15 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       this.clearSessionCookies(res);
       throw new UnauthorizedException('Session expired');
     }
+    const verifyMs = performance.now() - verifyStart;
 
     if (!UUID_PATTERN.test(payload.sid) || !UUID_PATTERN.test(payload.sub)) {
       this.clearSessionCookies(res);
       throw new UnauthorizedException('Session expired');
     }
 
+    const poolBefore = DEV_PERF_LOGS ? this.prisma.poolStats() : undefined;
+    const lookupStart = performance.now();
     const [session] = await this.prisma.withRetry(() =>
       this.prisma.$queryRaw<
         {
@@ -350,6 +360,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         WHERE s."id" = ${payload.sid}::uuid
         LIMIT 1`,
     );
+    const lookupMs = performance.now() - lookupStart;
     const now = new Date();
     if (
       !session ||
@@ -387,6 +398,7 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       session.role,
       session.id,
     );
+    const rotateStart = performance.now();
     // Atomic CAS: only rotate if refreshTokenHash still matches and session wasn't concurrently updated/revoked.
     const { count } = await this.prisma.adminSession.updateMany({
       where: {
@@ -413,6 +425,20 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
       throw new UnauthorizedException('Session refresh already in progress');
     }
     this.setSessionCookies(res, rotated.accessToken, rotated.refreshToken);
+    if (DEV_PERF_LOGS) {
+      const rotateMs = performance.now() - rotateStart;
+      const totalMs = performance.now() - totalStart;
+      if (totalMs >= 250) {
+        const pool = this.prisma.poolStats();
+        const reqPrefix = requestId ? `[${requestId}] ` : '';
+        const beforeTag = poolBefore
+          ? ` poolBefore=${poolBefore.totalCount}/${poolBefore.idleCount}/${poolBefore.waitingCount}`
+          : '';
+        this.log.debug(
+          `${reqPrefix}POST /auth/refresh verify=${verifyMs.toFixed(1)}ms lookup=${lookupMs.toFixed(1)}ms rotate=${rotateMs.toFixed(1)}ms total=${totalMs.toFixed(1)}ms${beforeTag} pool=${pool.totalCount}/${pool.idleCount}/${pool.waitingCount}`,
+        );
+      }
+    }
     return {
       id: session.admin_id,
       fullName: session.full_name ?? session.email ?? 'User',
@@ -440,29 +466,22 @@ export class AuthService implements OnModuleInit, OnModuleDestroy {
         // Invalid/expired cookie: still clear cookies below.
       }
     }
-    const ops: Promise<unknown>[] = [];
+    // Sequential on one warm socket avoids opening a second concurrent Neon TLS connection on logout.
     if (sessionId) {
-      ops.push(
-        this.prisma.adminSession.updateMany({
-          where: { id: sessionId, revokedAt: null },
-          data: { revokedAt: new Date() },
-        }),
-      );
+      await this.prisma.adminSession.updateMany({
+        where: { id: sessionId, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
     }
     if (admin) {
       const label = admin.email ?? admin.fullName ?? admin.id;
-      ops.push(
-        this.audit.record({
-          actor: admin,
-          action: 'LOGOUT',
-          targetType: 'auth',
-          targetId: admin.id,
-          summary: `${admin.role} "${label}" signed out`,
-        }),
-      );
-    }
-    if (ops.length) {
-      await Promise.all(ops);
+      await this.audit.record({
+        actor: admin,
+        action: 'LOGOUT',
+        targetType: 'auth',
+        targetId: admin.id,
+        summary: `${admin.role} "${label}" signed out`,
+      });
     }
     this.clearSessionCookies(res);
     return { ok: true };

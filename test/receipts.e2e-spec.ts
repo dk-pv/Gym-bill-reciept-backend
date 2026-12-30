@@ -241,8 +241,9 @@ describe('Billing (e2e)', () => {
         changeDue: '0',
         gstApplied: false,
         memberName: 'Asha Menon',
-        membershipStart: '2026-12-01T00:00:00.000Z',
-        membershipEnd: '2026-12-31T00:00:00.000Z',
+        // Plain catalogue items without a linked MembershipPlan never trust client membership dates.
+        membershipStart: null,
+        membershipEnd: null,
         issuer: { businessName: 'Test Gym', gstin: null },
       });
       expect(
@@ -1039,13 +1040,22 @@ describe('Billing (e2e)', () => {
           .expect(201)
       ).body as { id: string };
 
+      const plansRes = await agent.get('/api/v1/plans').expect(200);
+      const monthlyPlan = (
+        plansRes.body as Array<{
+          id: string;
+          planCode: string;
+          catalogueItemId: string;
+        }>
+      ).find((p) => p.planCode === 'MONTHLY')!;
+
       const original = (
         await issue(
           simpleReceipt({
             memberId: member.id,
             memberName: 'Keep Safe Member',
+            items: [{ catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 }],
             membershipStart: '2026-12-01',
-            membershipEnd: '2026-12-31',
           }),
         ).expect(201)
       ).body;
@@ -1082,8 +1092,8 @@ describe('Billing (e2e)', () => {
           ...simpleReceipt({
             memberId: member.id,
             memberName: 'Keep Safe Member',
+            items: [{ catalogueItemId: monthlyPlan.catalogueItemId, quantity: 1 }],
             membershipStart: '2026-12-01',
-            membershipEnd: '2026-12-31',
           }),
           reason: 'Corrected entry',
         }).expect(201)

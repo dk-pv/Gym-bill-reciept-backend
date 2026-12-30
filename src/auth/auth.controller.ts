@@ -13,6 +13,7 @@ import { Throttle } from '@nestjs/throttler';
 import { Transform } from 'class-transformer';
 import { IsEmail, IsString, Length, MaxLength } from 'class-validator';
 import type { Response } from 'express';
+import type { RequestWithId } from '../common/http.js';
 import {
   type AuthenticatedRequest,
   OptionalAuth,
@@ -49,10 +50,10 @@ export class AuthController {
   @HttpCode(200)
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   refresh(
-    @Req() req: AuthenticatedRequest,
+    @Req() req: AuthenticatedRequest & RequestWithId,
     @Res({ passthrough: true }) res: Response,
   ) {
-    return this.auth.refresh(req.cookies?.[REFRESH_COOKIE], res);
+    return this.auth.refresh(req.cookies?.[REFRESH_COOKIE], res, req.requestId);
   }
 
   @Post('logout')

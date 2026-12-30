@@ -70,6 +70,17 @@ export const RECEIPT_FONTS: ReceiptFont[] = [
 ].filter((f): f is ReceiptFont => !!f);
 
 export const mixcaseInstalled = !!mixcase;
+/**
+ * Explicit opt-in gate preventing a PDF-only / Desktop-only licensed Mixcase file from
+ * being served publicly via HTTP unless the client confirms Webfont license coverage.
+ */
+export const mixcaseWebfontEnabled =
+  mixcaseInstalled && process.env.ALLOW_MIXCASE_WEBFONT === 'true';
+
+export function isFontPubliclyServable(key: string): boolean {
+  if (key === 'mixcase') return mixcaseWebfontEnabled;
+  return RECEIPT_FONTS.some((f) => f.key === key);
+}
 
 /** Marks and joiners belong with the character before them (Indic vowel signs, ZWJ/ZWNJ). */
 const JOINS_PREVIOUS = /^(?:\p{M}|\u200c|\u200d|[\ufe00-\ufe0f])$/u;
@@ -145,12 +156,16 @@ export function unsupportedCharacters(text: string): string[] {
 @ApiTags('receipts')
 @Controller('fonts')
 export class FontsController {
-  /** Which receipt fonts are installed, for the editor's font notice. */
+  /** Which receipt fonts are installed and web-servable, for the editor's font notice. */
   @Get()
   list() {
+    const publicFonts = RECEIPT_FONTS.filter((f) =>
+      isFontPubliclyServable(f.key),
+    );
     return {
       mixcaseInstalled,
-      fonts: RECEIPT_FONTS.map((f) => ({ key: f.key, family: f.font.familyName })),
+      mixcaseWebfontEnabled,
+      fonts: publicFonts.map((f) => ({ key: f.key, family: f.font.familyName })),
     };
   }
 
@@ -159,6 +174,9 @@ export class FontsController {
   @Header('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800')
   @Header('Cross-Origin-Resource-Policy', 'cross-origin') // loaded by the web app's origin
   file(@Param('key') key: string) {
+    if (!isFontPubliclyServable(key)) {
+      throw new NotFoundException('Font not installed');
+    }
     const font = RECEIPT_FONTS.find((f) => f.key === key);
     if (!font) throw new NotFoundException('Font not installed');
     const otf = font.data.subarray(0, 4).toString('latin1') === 'OTTO';

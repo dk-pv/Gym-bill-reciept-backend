@@ -107,14 +107,24 @@ export class CreateReceiptDto {
   )
   memberPhone?: string;
   @IsOptional() @IsString() @Length(1, 60) @ReceiptText() membershipType?: string;
-  /** India calendar date, YYYY-MM-DD. */
+  /** India calendar date, YYYY-MM-DD. Defaults to today (IST) for FIXED plans when omitted. */
   @IsOptional()
-  @Matches(DATE_ONLY)
-  @IsISO8601({ strict: true })
+  @Matches(DATE_ONLY, {
+    message: 'Membership Start Date must be a valid YYYY-MM-DD date.',
+  })
+  @IsISO8601(
+    { strict: true },
+    { message: 'Membership Start Date is not a valid calendar date.' },
+  )
   membershipStart?: string;
   @IsOptional()
-  @Matches(DATE_ONLY)
-  @IsISO8601({ strict: true })
+  @Matches(DATE_ONLY, {
+    message: 'membershipEnd must be a valid YYYY-MM-DD date.',
+  })
+  @IsISO8601(
+    { strict: true },
+    { message: 'membershipEnd is not a valid calendar date.' },
+  )
   membershipEnd?: string;
 
   @IsArray({

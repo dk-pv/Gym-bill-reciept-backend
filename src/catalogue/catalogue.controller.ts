@@ -5,6 +5,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Logger,
   Module,
   NotFoundException,
   Param,
@@ -29,9 +30,20 @@ import {
   type AuthenticatedRequest,
   Roles,
 } from '../auth/auth.guard.js';
-import { isPrismaError, PrismaService } from '../database/prisma.service.js';
+import { DB_SCHEMA, isPrismaError, PrismaService } from '../database/prisma.service.js';
+import type { RequestWithId } from '../common/http.js';
+import { Prisma } from '../generated/prisma/client.js';
+import type { DurationUnit, PricingType } from '../generated/prisma/enums.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
-import { MONEY_PATTERN, RATE_PATTERN } from '../common/money.js';
+import { Decimal, MONEY_PATTERN, RATE_PATTERN } from '../common/money.js';
+
+const CATALOGUE_ITEMS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."catalogue_items"`);
+const MEMBERSHIP_PLANS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."membership_plans"`);
+const DEV_PERF_LOGS = process.env.NODE_ENV !== 'production';
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
 
 class CreateCatalogueItemDto {
   /** Shown on receipts; unique across the catalogue. */
@@ -59,6 +71,8 @@ class UpdateCatalogueItemDto extends PartialType(CreateCatalogueItemDto) {}
 @ApiTags('catalogue')
 @Controller('catalogue')
 export class CatalogueController {
+  private readonly log = new Logger('Catalogue');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly authGuard: AdminAuthGuard,
@@ -71,7 +85,7 @@ export class CatalogueController {
   @Get()
   @Roles('ADMIN', 'STAFF')
   async list(
-    @Req() req: AuthenticatedRequest,
+    @Req() req: AuthenticatedRequest & RequestWithId,
     @Query('includeInactive') includeInactive?: string,
     @Query('productsOnly') productsOnly?: string,
     @Query('q') q?: string,
@@ -85,56 +99,107 @@ export class CatalogueController {
       }
     }
     const search = q?.trim();
-    return this.prisma.withRetry(() =>
-      this.prisma.catalogueItem.findMany({
-        where: {
-          ...(wantInactive ? {} : { active: true }),
-          ...(onlyProducts
-            ? {
-                membershipPlan: { is: null },
-                NOT: {
-                  AND: [
-                    { name: { startsWith: 'TEST - ' } },
-                    {
-                      OR: [
-                        { name: { contains: 'membership', mode: 'insensitive' } },
-                        {
-                          name: {
-                            contains: 'personal training',
-                            mode: 'insensitive',
-                          },
-                        },
-                      ],
-                    },
-                  ],
-                },
-              }
-            : {}),
-          ...(search
-            ? {
-                OR: [
-                  { name: { contains: search, mode: 'insensitive' } },
-                  { description: { contains: search, mode: 'insensitive' } },
-                ],
-              }
-            : {}),
-        },
-        include: {
-          membershipPlan: {
-            select: {
-              id: true,
-              planCode: true,
-              durationValue: true,
-              durationUnit: true,
-              pricingType: true,
-              displayOrder: true,
-              archivedAt: true,
-            },
-          },
-        },
-        orderBy: { name: 'asc' },
-      }),
+    const conditions: Prisma.Sql[] = [];
+    if (!wantInactive) {
+      conditions.push(Prisma.sql`c."active" = true`);
+    }
+    if (onlyProducts) {
+      conditions.push(Prisma.sql`p."id" IS NULL`);
+      conditions.push(Prisma.sql`NOT (
+        c."name" LIKE 'TEST - %'
+        AND (
+          c."name" ILIKE '%membership%'
+          OR c."name" ILIKE '%personal training%'
+        )
+      )`);
+    }
+    if (search) {
+      const pattern = `%${escapeLikePattern(search)}%`;
+      conditions.push(
+        Prisma.sql`(c."name" ILIKE ${pattern} ESCAPE '\\' OR c."description" ILIKE ${pattern} ESCAPE '\\')`,
+      );
+    }
+    const whereClause = conditions.length
+      ? Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`
+      : Prisma.empty;
+
+    const startedAt = performance.now();
+    // Single SQL LEFT JOIN replaces Prisma's two-query relation load.
+    const rows = await this.prisma.withRetry(() =>
+      this.prisma.$queryRaw<
+        {
+          id: string;
+          name: string;
+          description: string | null;
+          price: string;
+          gst_rate: string;
+          sac_code: string | null;
+          active: boolean;
+          created_at: Date;
+          updated_at: Date;
+          plan_id: string | null;
+          plan_code: string | null;
+          plan_duration_value: number | null;
+          plan_duration_unit: DurationUnit | null;
+          plan_pricing_type: PricingType | null;
+          plan_display_order: number | null;
+          plan_archived_at: Date | null;
+        }[]
+      >`
+        SELECT
+          c."id",
+          c."name",
+          c."description",
+          c."price"::text AS "price",
+          c."gst_rate"::text AS "gst_rate",
+          c."sac_code",
+          c."active",
+          c."created_at",
+          c."updated_at",
+          p."id" AS "plan_id",
+          p."plan_code" AS "plan_code",
+          p."duration_value" AS "plan_duration_value",
+          p."duration_unit" AS "plan_duration_unit",
+          p."pricing_type" AS "plan_pricing_type",
+          p."display_order" AS "plan_display_order",
+          p."archived_at" AS "plan_archived_at"
+        FROM ${CATALOGUE_ITEMS_TABLE} AS c
+        LEFT JOIN ${MEMBERSHIP_PLANS_TABLE} AS p ON p."catalogue_item_id" = c."id"
+        ${whereClause}
+        ORDER BY c."name" ASC`,
     );
+    if (DEV_PERF_LOGS) {
+      const dbMs = performance.now() - startedAt;
+      if (dbMs >= 250) {
+        const pool = this.prisma.poolStats();
+        const reqPrefix = req.requestId ? `[${req.requestId}] ` : '';
+        this.log.debug(
+          `${reqPrefix}GET /catalogue db=${dbMs.toFixed(1)}ms rows=${rows.length} pool=${pool.totalCount}/${pool.idleCount}/${pool.waitingCount}`,
+        );
+      }
+    }
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      description: r.description,
+      price: new Decimal(r.price),
+      gstRate: new Decimal(r.gst_rate),
+      sacCode: r.sac_code,
+      active: r.active,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      membershipPlan: r.plan_id
+        ? {
+            id: r.plan_id,
+            planCode: r.plan_code!,
+            durationValue: r.plan_duration_value!,
+            durationUnit: r.plan_duration_unit!,
+            pricingType: r.plan_pricing_type!,
+            displayOrder: r.plan_display_order!,
+            archivedAt: r.plan_archived_at,
+          }
+        : null,
+    }));
   }
 
   @Post()

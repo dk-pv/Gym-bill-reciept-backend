@@ -173,14 +173,18 @@ describe('databaseProblem, pool configuration & transient recovery', () => {
     ).toBe(false);
   });
 
-  it('configures short-idle bounded pool suitable for Neon -pooler without holding stale sockets', () => {
+  it('configures keepalive bounded pool suitable for Neon -pooler without excessive churn or stale lifetimes', () => {
     expect(POOL_CONFIG.max).toBeLessThanOrEqual(10);
-    expect(POOL_CONFIG.idleTimeoutMillis).toBeGreaterThanOrEqual(5_000);
-    expect(POOL_CONFIG.idleTimeoutMillis).toBeLessThanOrEqual(20_000);
+    expect(POOL_CONFIG.idleTimeoutMillis).toBeGreaterThanOrEqual(15_000);
+    expect(POOL_CONFIG.idleTimeoutMillis).toBeLessThanOrEqual(60_000);
     expect(POOL_CONFIG.connectionTimeoutMillis).toBeGreaterThanOrEqual(10_000);
     expect(POOL_CONFIG.allowExitOnIdle).toBe(false);
     expect(POOL_CONFIG.keepAlive).toBe(true);
+    expect(POOL_CONFIG.keepAliveInitialDelayMillis).toBeLessThanOrEqual(10_000);
     expect(POOL_CONFIG.maxLifetimeSeconds).toBeGreaterThan(0);
+    expect(POOL_CONFIG.idleTimeoutMillis).toBeLessThan(
+      POOL_CONFIG.maxLifetimeSeconds * 1000,
+    );
     expect(POOL_CONFIG.query_timeout).toBeGreaterThan(0);
     expect(POOL_CONFIG.statement_timeout).toBeGreaterThan(0);
   });
@@ -314,45 +318,85 @@ describe('databaseProblem, pool configuration & transient recovery', () => {
     process.env.JWT_ACCESS_SECRET = 'test-secret-0123456789abcdef01234567';
     const prisma = new PrismaService(new AppConfig());
     const { MIGRATIONS } = await import('./prisma.service.js');
-    let phase: 'ready' | 'missing' | 'down' = 'ready';
+    let phase: 'ready' | 'missing' | 'no-table' | 'down' = 'ready';
     let calls = 0;
-    prisma.$queryRaw = (async (strings: TemplateStringsArray) => {
+    const setMock = (fn: PrismaService['$queryRaw']) => {
+      prisma.$queryRaw = fn;
+    };
+    const defaultMock = (async (strings: TemplateStringsArray) => {
       calls++;
       const sql = strings.join(' ');
       if (phase === 'down') {
         throw new Error('Connection terminated unexpectedly');
       }
-      if (sql.includes('to_regclass')) {
-        return [{ found: true }];
-      }
       if (sql.includes('migration_name')) {
+        if (phase === 'no-table') {
+          throw prismaKnown('P2010', {
+            driverAdapterError: {
+              cause: {
+                kind: 'TableDoesNotExist',
+                table: 'gym_billing._prisma_migrations',
+                originalCode: '42P01',
+              },
+            },
+          });
+        }
         return phase === 'ready' ? MIGRATIONS.map((name) => ({ name })) : [];
       }
       return [{ '?column?': 1 }];
     }) as unknown as PrismaService['$queryRaw'];
+    setMock(defaultMock);
     try {
-      // First check runs full migration verification (2 queries).
+      // First check runs single-query migration verification (1 query instead of 2).
       expect(await prisma.schemaStatus({ retries: 0 })).toEqual({ ready: true, pending: [] });
-      expect(calls).toBe(2);
+      expect(calls).toBe(1);
 
       // Subsequent check within TTL only runs lightweight SELECT 1 (1 query).
       expect(await prisma.schemaStatus({ retries: 0 })).toEqual({ ready: true, pending: [] });
-      expect(calls).toBe(3);
+      expect(calls).toBe(2);
+
+      // Concurrent cached SELECT 1 pings coalesce into a single query.
+      let pingCalls = 0;
+      let releasePing!: () => void;
+      const pingGate = new Promise<void>((resolve) => {
+        releasePing = resolve;
+      });
+      setMock((async () => {
+        pingCalls++;
+        await pingGate;
+        return [{ '?column?': 1 }];
+      }) as unknown as PrismaService['$queryRaw']);
+      const ping1 = prisma.schemaStatus({ retries: 0 });
+      const ping2 = prisma.schemaStatus({ retries: 0 });
+      releasePing();
+      expect(await Promise.all([ping1, ping2])).toEqual([
+        { ready: true, pending: [] },
+        { ready: true, pending: [] },
+      ]);
+      expect(pingCalls).toBe(1);
+      setMock(defaultMock);
 
       // If DB drops, cache invalidates and error propagates immediately.
       phase = 'down';
       await expect(prisma.schemaStatus({ retries: 0 })).rejects.toThrow();
-      expect(calls).toBe(4);
+      expect(calls).toBe(3);
 
-      // After recovery, unready schema is never cached.
+      // After recovery, unready schema (missing rows or missing table) is never cached.
       phase = 'missing';
       const unready1 = await prisma.schemaStatus({ retries: 0 });
       const unready2 = await prisma.schemaStatus({ retries: 0 });
       expect(unready1.ready).toBe(false);
       expect(unready2.ready).toBe(false);
-      expect(calls).toBe(8);
+      expect(calls).toBe(5);
 
-      // Concurrent retries:0 health probes coalesce cleanly while retries:2 stays separate.
+      phase = 'no-table';
+      const noTable1 = await prisma.schemaStatus({ retries: 0 });
+      const noTable2 = await prisma.schemaStatus({ retries: 0 });
+      expect(noTable1).toEqual({ ready: false, pending: MIGRATIONS });
+      expect(noTable2).toEqual({ ready: false, pending: MIGRATIONS });
+      expect(calls).toBe(7);
+
+      // Concurrent startupCheck (retries: 2) and /health (retries: 0) coalesce onto ONE probe.
       let probeCalls = 0;
       let releaseProbe!: () => void;
       const probeGate = new Promise<void>((resolve) => {
@@ -361,19 +405,42 @@ describe('databaseProblem, pool configuration & transient recovery', () => {
       prisma.$queryRaw = (async (strings: TemplateStringsArray) => {
         probeCalls++;
         const sql = strings.join(' ');
-        if (sql.includes('to_regclass')) {
+        if (sql.includes('migration_name')) {
           await probeGate;
-          return [{ found: true }];
+          return MIGRATIONS.map((name) => ({ name }));
         }
-        return MIGRATIONS.map((name) => ({ name }));
+        return [{ '?column?': 1 }];
       }) as unknown as PrismaService['$queryRaw'];
-      const p1 = prisma.schemaStatus({ retries: 0 });
+      const p1 = prisma.schemaStatus({ retries: 2 });
       const p2 = prisma.schemaStatus({ retries: 0 });
       releaseProbe();
       const [r1, r2] = await Promise.all([p1, p2]);
       expect(r1).toEqual({ ready: true, pending: [] });
       expect(r2).toEqual({ ready: true, pending: [] });
-      expect(probeCalls).toBe(2);
+      expect(probeCalls).toBe(1);
+
+      // When attempt #1 fails transiently, /health (retries: 0) fails fast while startupCheck retries.
+      (prisma as unknown as { schemaReadyUntil: number }).schemaReadyUntil = 0;
+      let retryProbeCalls = 0;
+      let releaseFirstAttempt!: () => void;
+      const firstAttemptGate = new Promise<void>((resolve) => {
+        releaseFirstAttempt = resolve;
+      });
+      prisma.$queryRaw = (async (strings: TemplateStringsArray) => {
+        retryProbeCalls++;
+        const sql = strings.join(' ');
+        if (sql.includes('migration_name') && retryProbeCalls === 1) {
+          await firstAttemptGate;
+          throw new Error('Connection terminated unexpectedly');
+        }
+        return MIGRATIONS.map((name) => ({ name }));
+      }) as unknown as PrismaService['$queryRaw'];
+      const startupCall = prisma.schemaStatus({ retries: 2, force: false });
+      const healthCall = prisma.schemaStatus({ retries: 0 });
+      releaseFirstAttempt();
+      await expect(healthCall).rejects.toThrow('Connection terminated unexpectedly');
+      expect(await startupCall).toEqual({ ready: true, pending: [] });
+      expect(retryProbeCalls).toBe(2);
     } finally {
       process.env.DATABASE_URL = origUrl;
       process.env.CORS_ORIGINS = origCors;

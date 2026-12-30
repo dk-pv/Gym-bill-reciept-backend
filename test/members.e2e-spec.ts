@@ -1938,4 +1938,353 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       }),
     ).rejects.toThrow();
   });
+
+  it('supports required/backdated Membership Start Date while preserving IST receipt date, half-open intervals, sequential scheduling, reissue, and non-plan guards', async () => {
+    const today = istDate(new Date());
+    const tomorrow = addDurationYmd(today, 1, 'DAYS');
+    const tenDaysAgo = addDurationYmd(today, -10, 'DAYS');
+    const fiveDaysAgo = addDurationYmd(today, -5, 'DAYS');
+    const twoMonthsAgo = addDurationYmd(today, -2, 'MONTHS');
+
+    const plansRes = await admin.get('/api/v1/plans').expect(200);
+    const allPlans = plansRes.body as Array<{
+      id: string;
+      planCode: string;
+      name: string;
+      catalogueItemId: string;
+    }>;
+    const monthly = allPlans.find((p) => p.planCode === 'MONTHLY')!;
+    const quarterly = allPlans.find((p) => p.planCode === 'QUARTERLY')!;
+    const cap = (
+      await admin.get('/api/v1/catalogue').expect(200)
+    ).body.find((i: { name: string }) => i.name === 'Cap Duplicate Guard E2E') as {
+      id: string;
+    };
+
+    const issueWithQuote = async (
+      items: Array<Record<string, unknown>>,
+      extra: Record<string, unknown> = {},
+      idempotencyKey = key(),
+    ) => {
+      const q = await admin
+        .post('/api/v1/receipts/quote')
+        .set(CSRF)
+        .send({ items })
+        .expect(200);
+      return admin
+        .post('/api/v1/receipts')
+        .set(CSRF)
+        .set('Idempotency-Key', idempotencyKey)
+        .send({
+          items,
+          paymentMethod: 'CASH',
+          quoteHash: q.body.quoteHash,
+          ...extra,
+        });
+    };
+
+    // 1. Backdated ACTIVE membership: ignores spoofed membershipEnd, keeps issuedAt = today IST,
+    //    and preserves half-open interval (start + 1 month).
+    const mBack = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Backdated Active Member', mobile: '+91 9866600001' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+
+    const backRes = await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mBack.id,
+        memberCode: mBack.memberCode,
+        memberName: mBack.name,
+        membershipPlanId: monthly.id,
+        membershipType: monthly.name,
+        membershipStart: tenDaysAgo,
+        membershipEnd: tomorrow, // spoofed: server must ignore and compute from duration
+      },
+    );
+    expect(backRes.status).toBe(201);
+    const expectedBackEnd = addDurationYmd(tenDaysAgo, 1, 'MONTHS');
+    expect(istDate(new Date(backRes.body.issuedAt as string))).toBe(today);
+    expect(backRes.body.membershipStart.slice(0, 10)).toBe(tenDaysAgo);
+    expect(backRes.body.membershipEnd.slice(0, 10)).toBe(expectedBackEnd);
+
+    // Thermal PDF export succeeds for backdated receipt.
+    const backPdf = await admin
+      .get(`/api/v1/receipts/${backRes.body.id}/pdf?format=thermal`)
+      .buffer(true)
+      .parse(binary)
+      .expect(200);
+    expect((backPdf.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+    const mBackDetail = (await admin.get(`/api/v1/members/${mBack.id}`).expect(200)).body as {
+      status: string;
+      membershipStartDate: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<{ startDate: string; expiryDate: string; status: string }>;
+    };
+    expect(mBackDetail.status).toBe('ACTIVE');
+    expect(mBackDetail.membershipStartDate?.slice(0, 10)).toBe(tenDaysAgo);
+    expect(mBackDetail.membershipExpiryDate?.slice(0, 10)).toBe(expectedBackEnd);
+    expect(mBackDetail.history).toHaveLength(1);
+    expect(mBackDetail.history[0].status).toBe('ACTIVE');
+
+    // 2. Future date, invalid calendar date, and empty string are rejected with 400.
+    for (const badDate of [tomorrow, '2026-02-30', '01-01-2027', '']) {
+      const bad = await issueWithQuote(
+        [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+        {
+          memberId: mBack.id,
+          memberCode: mBack.memberCode,
+          memberName: mBack.name,
+          membershipStart: badDate,
+        },
+      );
+      expect(bad.status).toBe(400);
+    }
+
+    // 3. Reusing an Idempotency-Key with a different membershipStart returns 422.
+    const idemKey = key();
+    const mIdem = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Idem Date Member', mobile: '+91 9866600002' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+    await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mIdem.id,
+        memberCode: mIdem.memberCode,
+        memberName: mIdem.name,
+        membershipStart: tenDaysAgo,
+      },
+      idemKey,
+    ).then((r) => expect(r.status).toBe(201));
+    await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mIdem.id,
+        memberCode: mIdem.memberCode,
+        memberName: mIdem.name,
+        membershipStart: fiveDaysAgo,
+      },
+      idemKey,
+    ).then((r) => expect(r.status).toBe(422));
+
+    // 4. Existing ACTIVE membership: passing an earlier date must NOT override or overlap;
+    //    sequential scheduling anchors at existing expiry (expectedBackEnd).
+    const queuedRes = await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mBack.id,
+        memberCode: mBack.memberCode,
+        memberName: mBack.name,
+        membershipStart: twoMonthsAgo,
+      },
+    );
+    expect(queuedRes.status).toBe(201);
+    expect(queuedRes.body.membershipStart.slice(0, 10)).toBe(expectedBackEnd);
+    expect(queuedRes.body.membershipEnd.slice(0, 10)).toBe(
+      addDurationYmd(expectedBackEnd, 1, 'MONTHS'),
+    );
+    const mBackAfterQueue = (await admin.get(`/api/v1/members/${mBack.id}`).expect(200)).body as {
+      membershipExpiryDate: string | null;
+      upcomingMemberships: Array<{ startDate: string; expiryDate: string; status: string }>;
+    };
+    expect(mBackAfterQueue.membershipExpiryDate?.slice(0, 10)).toBe(expectedBackEnd);
+    expect(mBackAfterQueue.upcomingMemberships).toHaveLength(1);
+    expect(mBackAfterQueue.upcomingMemberships[0].startDate.slice(0, 10)).toBe(expectedBackEnd);
+
+    // 5. Multiple FIXED plans (including quantity > 1) chain sequentially from the single backdated start date.
+    const mMulti = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Multi Plan Backdate Member', mobile: '+91 9866600003' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+    const p1End = addDurationYmd(tenDaysAgo, 1, 'MONTHS');
+    const p2End = addDurationYmd(p1End, 1, 'MONTHS');
+    const p3End = addDurationYmd(p2End, 3, 'MONTHS');
+    const multiRes = await issueWithQuote(
+      [
+        { catalogueItemId: monthly.catalogueItemId, quantity: 2 },
+        { catalogueItemId: quarterly.catalogueItemId, quantity: 1 },
+      ],
+      {
+        memberId: mMulti.id,
+        memberCode: mMulti.memberCode,
+        memberName: mMulti.name,
+        membershipStart: tenDaysAgo,
+      },
+    );
+    expect(multiRes.status).toBe(201);
+    expect(multiRes.body.membershipStart.slice(0, 10)).toBe(tenDaysAgo);
+    expect(multiRes.body.membershipEnd.slice(0, 10)).toBe(p3End);
+    const mMultiHist = (
+      await prisma.membershipHistory.findMany({
+        where: { memberId: mMulti.id },
+        orderBy: { startDate: 'asc' },
+      })
+    ).map((h) => [
+      h.startDate?.toISOString().slice(0, 10),
+      h.expiryDate?.toISOString().slice(0, 10),
+      h.status,
+    ]);
+    expect(mMultiHist).toEqual([
+      [tenDaysAgo, p1End, 'ACTIVE'],
+      [p1End, p2End, 'UPCOMING'],
+      [p2End, p3End, 'UPCOMING'],
+    ]);
+
+    // 6. Backdated already-EXPIRED membership on a new member: history row is EXPIRED,
+    //    member snapshot shows EXPIRED with that plan and dates.
+    const mExp = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Backdated Expired Member', mobile: '+91 9866600004' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+    const expEnd = addDurationYmd(twoMonthsAgo, 1, 'MONTHS');
+    const expRes = await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mExp.id,
+        memberCode: mExp.memberCode,
+        memberName: mExp.name,
+        membershipStart: twoMonthsAgo,
+      },
+    );
+    expect(expRes.status).toBe(201);
+    expect(istDate(new Date(expRes.body.issuedAt as string))).toBe(today);
+    expect(expRes.body.membershipStart.slice(0, 10)).toBe(twoMonthsAgo);
+    expect(expRes.body.membershipEnd.slice(0, 10)).toBe(expEnd);
+    const mExpDetail = (await admin.get(`/api/v1/members/${mExp.id}`).expect(200)).body as {
+      status: string;
+      membershipPlanId: string | null;
+      membershipStartDate: string | null;
+      membershipExpiryDate: string | null;
+      history: Array<{ status: string }>;
+    };
+    expect(mExpDetail.status).toBe('EXPIRED');
+    expect(mExpDetail.membershipPlanId).toBe(monthly.id);
+    expect(mExpDetail.membershipStartDate?.slice(0, 10)).toBe(twoMonthsAgo);
+    expect(mExpDetail.membershipExpiryDate?.slice(0, 10)).toBe(expEnd);
+    expect(mExpDetail.history.map((h) => h.status)).toEqual(['EXPIRED']);
+
+    // 7. Overlapping an existing EXPIRED period returns 409; exact half-open boundary succeeds.
+    const overlapAttempt = await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mExp.id,
+        memberCode: mExp.memberCode,
+        memberName: mExp.name,
+        membershipStart: addDurationYmd(twoMonthsAgo, 10, 'DAYS'),
+      },
+    );
+    expect(overlapAttempt.status).toBe(409);
+
+    // 8. Reissue of already-EXPIRED backdated receipt marks old EXPIRED row CANCELLED
+    //    (zero duplicate EXPIRED rows) and applies the corrected start date with fresh issuedAt.
+    const qReissue = await admin
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }] })
+      .expect(200);
+    const reissuedExp = await admin
+      .post(`/api/v1/receipts/${expRes.body.id}/reissue`)
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberId: mExp.id,
+        memberCode: mExp.memberCode,
+        memberName: mExp.name,
+        membershipPlanId: monthly.id,
+        membershipType: monthly.name,
+        membershipStart: tenDaysAgo,
+        items: [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        quoteHash: qReissue.body.quoteHash,
+        reason: 'Corrected joining date',
+      })
+      .expect(201);
+    expect(istDate(new Date(reissuedExp.body.issuedAt as string))).toBe(today);
+    expect(reissuedExp.body.membershipStart.slice(0, 10)).toBe(tenDaysAgo);
+    expect(reissuedExp.body.membershipEnd.slice(0, 10)).toBe(
+      addDurationYmd(tenDaysAgo, 1, 'MONTHS'),
+    );
+    const expHistAfterReissue = await prisma.membershipHistory.findMany({
+      where: { memberId: mExp.id },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(expHistAfterReissue).toHaveLength(2);
+    expect(expHistAfterReissue.map((h) => h.status)).toEqual(['CANCELLED', 'ACTIVE']);
+
+    // Exact half-open boundary touching an EXPIRED period succeeds (zero overlap).
+    const mBoundary = (
+      await admin
+        .post('/api/v1/billing/members')
+        .set(CSRF)
+        .send({ name: 'Half Open Boundary Member', mobile: '+91 9866600005' })
+        .expect(201)
+    ).body as { id: string; memberCode: string; name: string };
+    await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mBoundary.id,
+        memberCode: mBoundary.memberCode,
+        memberName: mBoundary.name,
+        membershipStart: twoMonthsAgo,
+      },
+    ).then((r) => expect(r.status).toBe(201));
+    await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mBoundary.id,
+        memberCode: mBoundary.memberCode,
+        memberName: mBoundary.name,
+        membershipStart: expEnd,
+      },
+    ).then((r) => expect(r.status).toBe(201));
+
+    // 9. Product-only and custom-only receipts with membership dates MUST NOT store dates or create history.
+    const beforeNonPlanHist = await prisma.membershipHistory.count({
+      where: { memberId: mExp.id },
+    });
+    const prodWithDates = await issueWithQuote(
+      [{ catalogueItemId: cap.id, quantity: 1 }],
+      {
+        memberId: mExp.id,
+        memberCode: mExp.memberCode,
+        memberName: mExp.name,
+        membershipStart: tenDaysAgo,
+        membershipEnd: addDurationYmd(tenDaysAgo, 1, 'MONTHS'),
+      },
+    );
+    expect(prodWithDates.status).toBe(201);
+    expect(prodWithDates.body.membershipStart).toBeNull();
+    expect(prodWithDates.body.membershipEnd).toBeNull();
+
+    const customWithDates = await issueWithQuote(
+      [{ customName: 'Locker Rental', unitPrice: '300', quantity: 1 }],
+      {
+        memberId: mExp.id,
+        memberCode: mExp.memberCode,
+        memberName: mExp.name,
+        membershipStart: tenDaysAgo,
+        membershipEnd: addDurationYmd(tenDaysAgo, 1, 'MONTHS'),
+      },
+    );
+    expect(customWithDates.status).toBe(201);
+    expect(customWithDates.body.membershipStart).toBeNull();
+    expect(customWithDates.body.membershipEnd).toBeNull();
+    expect(
+      await prisma.membershipHistory.count({ where: { memberId: mExp.id } }),
+    ).toBe(beforeNonPlanHist);
+  });
 });

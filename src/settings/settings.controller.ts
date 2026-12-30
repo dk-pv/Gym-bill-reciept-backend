@@ -39,19 +39,26 @@ import {
   DISPLAY_PHONE_PATTERN,
   PHONE_PATTERN,
 } from '../common/phone.js';
+import type { RequestWithId } from '../common/http.js';
 import { AuditService } from '../audit/audit.module.js';
 import {
   type AuthenticatedAdmin,
   type AuthenticatedRequest,
   Roles,
 } from '../auth/auth.guard.js';
-import { isPrismaError, PrismaService } from '../database/prisma.service.js';
+import { DB_SCHEMA, isPrismaError, PrismaService } from '../database/prisma.service.js';
+import { Prisma } from '../generated/prisma/client.js';
+import type { GymSettings } from '../generated/prisma/client.js';
 import { AssetKind, MemberIdYearMode } from '../generated/prisma/enums.js';
 import { formatMemberId, memberIdScopeKey } from '../members/member-id.js';
 import { assertDrawableImage } from '../receipts/receipt-pdf.js';
-import { MONEY_PATTERN } from '../common/money.js';
+import { Decimal, MONEY_PATTERN } from '../common/money.js';
 import { ReceiptText } from '../receipts/receipt-fonts.js';
 import { StorageService } from '../storage/storage.service.js';
+
+const GYM_SETTINGS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."gym_settings"`);
+const MEDIA_ASSETS_TABLE = Prisma.raw(`"${DB_SCHEMA}"."media_assets"`);
+const DEV_PERF_LOGS = process.env.NODE_ENV !== 'production';
 
 export { PHONE_PATTERN };
 const DISPLAY_PHONE = DISPLAY_PHONE_PATTERN;
@@ -103,6 +110,8 @@ class GymSettingsDto {
   @IsOptional() @IsString() @Length(1, 60) @ReceiptText() validityLabel?: string;
   @IsOptional() @IsString() @MaxLength(300) @ReceiptText(true) thankYouMessage?: string;
   @IsOptional() @IsBoolean() showLogo?: boolean;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(50) @Max(180)
+  logoSizePercent?: number;
   /** Leave false until the GST registration has been verified (see docs/GST.md). */
   @IsBoolean() gstEnabled: boolean;
   @IsOptional() @IsGstin() gstin?: string;
@@ -177,42 +186,32 @@ function assetUrlFor(
 @ApiTags('settings')
 @Controller('settings')
 export class SettingsController {
+  private readonly log = new Logger('Settings');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly audit: AuditService,
   ) {}
 
-  private async getWithAssets() {
-    const { settings, assets } = await this.prisma.withRetry(async () => {
-      const settings = await this.prisma.gymSettings.findUnique({
-        where: { id: 1 },
-      });
-      if (!settings) {
-        return { settings: null, assets: [] as { id: string; publicUrl: string | null }[] };
-      }
-      const assetIds = [
-        ...new Set(
-          [
-            settings.logoAssetId,
-            settings.headerImageAssetId,
-            settings.receiptAssetId,
-          ].filter((id): id is string => Boolean(id)),
-        ),
-      ];
-      // Fetch referenced media assets in one query only when configured, avoiding
-      // unnecessary parallel pool queries on Prisma's relation loader.
-      const assets = assetIds.length
-        ? await this.prisma.mediaAsset.findMany({
+  private async formatSettingsWithAssets(settings: GymSettings) {
+    const assetIds = [
+      ...new Set(
+        [
+          settings.logoAssetId,
+          settings.headerImageAssetId,
+          settings.receiptAssetId,
+        ].filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const assets = assetIds.length
+      ? await this.prisma.withRetry(() =>
+          this.prisma.mediaAsset.findMany({
             where: { id: { in: assetIds } },
             select: { id: true, publicUrl: true },
-          })
-        : [];
-      return { settings, assets };
-    });
-    if (!settings) {
-      throw new NotFoundException('Gym settings have not been configured yet');
-    }
+          }),
+        )
+      : [];
     const byId = new Map(assets.map((a) => [a.id, a]));
     return {
       ...settings,
@@ -232,28 +231,186 @@ export class SettingsController {
     };
   }
 
+  private async getWithAssets(requestId?: string) {
+    const startedAt = performance.now();
+    // Single SQL LEFT JOIN fetches gym_settings and all referenced asset URLs in one round trip.
+    const [row] = await this.prisma.withRetry(() =>
+      this.prisma.$queryRaw<
+        {
+          id: number;
+          business_name: string;
+          address: string;
+          city: string | null;
+          state: string | null;
+          pin_code: string | null;
+          phone: string | null;
+          email: string | null;
+          header_text: string | null;
+          logo_sha256: string | null;
+          logo_asset_id: string | null;
+          header_image_asset_id: string | null;
+          receipt_asset_id: string | null;
+          show_logo: boolean;
+          logo_size_percent: number;
+          receipt_heading: string | null;
+          receipt_prefix: string;
+          receipt_footer: string | null;
+          validity_label: string;
+          thank_you_message: string | null;
+          gst_enabled: boolean;
+          gstin: string | null;
+          gst_legal_name: string | null;
+          prices_include_gst: boolean;
+          paper_width_mm: number;
+          member_id_prefix: string;
+          member_id_separator: string;
+          member_id_digits: number;
+          member_id_start_number: number;
+          member_id_year_mode: MemberIdYearMode;
+          pt_enabled: boolean;
+          pt_rate_per_session: string;
+          updated_at: Date;
+          logo_public_url: string | null;
+          header_public_url: string | null;
+          receipt_public_url: string | null;
+        }[]
+      >`
+        SELECT
+          s."id",
+          s."business_name",
+          s."address",
+          s."city",
+          s."state",
+          s."pin_code",
+          s."phone",
+          s."email",
+          s."header_text",
+          s."logo_sha256",
+          s."logo_asset_id",
+          s."header_image_asset_id",
+          s."receipt_asset_id",
+          s."show_logo",
+          s."logo_size_percent",
+          s."receipt_heading",
+          s."receipt_prefix",
+          s."receipt_footer",
+          s."validity_label",
+          s."thank_you_message",
+          s."gst_enabled",
+          s."gstin",
+          s."gst_legal_name",
+          s."prices_include_gst",
+          s."paper_width_mm",
+          s."member_id_prefix",
+          s."member_id_separator",
+          s."member_id_digits",
+          s."member_id_start_number",
+          s."member_id_year_mode",
+          s."pt_enabled",
+          s."pt_rate_per_session"::text AS "pt_rate_per_session",
+          s."updated_at",
+          la."public_url" AS "logo_public_url",
+          ha."public_url" AS "header_public_url",
+          ra."public_url" AS "receipt_public_url"
+        FROM ${GYM_SETTINGS_TABLE} AS s
+        LEFT JOIN ${MEDIA_ASSETS_TABLE} AS la ON la."id" = s."logo_asset_id"
+        LEFT JOIN ${MEDIA_ASSETS_TABLE} AS ha ON ha."id" = s."header_image_asset_id"
+        LEFT JOIN ${MEDIA_ASSETS_TABLE} AS ra ON ra."id" = s."receipt_asset_id"
+        WHERE s."id" = 1
+        LIMIT 1`,
+    );
+    if (DEV_PERF_LOGS) {
+      const dbMs = performance.now() - startedAt;
+      if (dbMs >= 250) {
+        const pool = this.prisma.poolStats();
+        const reqPrefix = requestId ? `[${requestId}] ` : '';
+        this.log.debug(
+          `${reqPrefix}GET /settings db=${dbMs.toFixed(1)}ms pool=${pool.totalCount}/${pool.idleCount}/${pool.waitingCount}`,
+        );
+      }
+    }
+    if (!row) {
+      throw new NotFoundException('Gym settings have not been configured yet');
+    }
+    return {
+      id: row.id,
+      businessName: row.business_name,
+      address: row.address,
+      city: row.city,
+      state: row.state,
+      pinCode: row.pin_code,
+      phone: row.phone,
+      email: row.email,
+      headerText: row.header_text,
+      logoSha256: row.logo_sha256,
+      logoAssetId: row.logo_asset_id,
+      headerImageAssetId: row.header_image_asset_id,
+      receiptAssetId: row.receipt_asset_id,
+      showLogo: row.show_logo,
+      logoSizePercent: row.logo_size_percent,
+      receiptHeading: row.receipt_heading,
+      receiptPrefix: row.receipt_prefix,
+      receiptFooter: row.receipt_footer,
+      validityLabel: row.validity_label,
+      thankYouMessage: row.thank_you_message,
+      gstEnabled: row.gst_enabled,
+      gstin: row.gstin,
+      gstLegalName: row.gst_legal_name,
+      pricesIncludeGst: row.prices_include_gst,
+      paperWidthMm: row.paper_width_mm,
+      memberIdPrefix: row.member_id_prefix,
+      memberIdSeparator: row.member_id_separator,
+      memberIdDigits: row.member_id_digits,
+      memberIdStartNumber: row.member_id_start_number,
+      memberIdYearMode: row.member_id_year_mode,
+      ptEnabled: row.pt_enabled,
+      ptRatePerSession: new Decimal(row.pt_rate_per_session),
+      updatedAt: row.updated_at,
+      logoUrl:
+        row.logo_asset_id
+          ? row.logo_public_url || `/assets/${row.logo_asset_id}`
+          : row.logo_sha256
+            ? `/logos/${row.logo_sha256}`
+            : null,
+      headerImageUrl: row.header_image_asset_id
+        ? row.header_public_url || `/assets/${row.header_image_asset_id}`
+        : null,
+      receiptAssetUrl: row.receipt_asset_id
+        ? row.receipt_public_url || `/assets/${row.receipt_asset_id}`
+        : null,
+      storageMode: this.storage.usesObjectStorage ? 's3' : 'postgres',
+    };
+  }
+
   /** Business details printed on receipts. 404 until configured. */
   @Get()
   @Roles('ADMIN', 'STAFF')
-  get() {
-    return this.getWithAssets();
+  get(@Req() req?: AuthenticatedRequest & RequestWithId) {
+    return this.getWithAssets(req?.requestId);
   }
 
   /** Creates or replaces the business details. Affects only receipts issued afterwards. */
   @Put()
   @Roles('ADMIN')
-  async put(@Body() dto: GymSettingsDto, @Req() req?: AuthenticatedRequest) {
+  async put(
+    @Body() dto: GymSettingsDto,
+    @Req() req?: AuthenticatedRequest & RequestWithId,
+  ) {
+    const totalStart = performance.now();
     if (dto.gstEnabled && (!dto.gstin || !dto.gstLegalName)) {
       throw new BadRequestException(
         'GST mode needs the verified GSTIN and legal name',
       );
     }
+    let gstCheckMs = 0;
     if (dto.gstEnabled) {
+      const gstStart = performance.now();
       // Every item must be ready to print on a tax invoice (docs/GST.md).
       const missing = await this.prisma.catalogueItem.findMany({
         where: { active: true, sacCode: null },
         select: { name: true },
       });
+      gstCheckMs = performance.now() - gstStart;
       if (missing.length) {
         throw new BadRequestException(
           `Add a SAC code to these items before enabling GST: ${missing.map((i) => i.name).join(', ')}`,
@@ -276,6 +433,9 @@ export class SettingsController {
       validityLabel: dto.validityLabel?.trim() || 'MEMBERSHIP VALID THRU',
       thankYouMessage: dto.thankYouMessage?.trim() || null,
       showLogo: dto.showLogo ?? true,
+      ...(dto.logoSizePercent !== undefined
+        ? { logoSizePercent: dto.logoSizePercent }
+        : {}),
       gstEnabled: dto.gstEnabled,
       pricesIncludeGst: dto.pricesIncludeGst,
       gstin: dto.gstin ?? null,
@@ -300,9 +460,10 @@ export class SettingsController {
         : {}),
     };
     const actor: AuthenticatedAdmin | undefined = req?.admin;
-    await this.prisma.$transaction(
+    const txStart = performance.now();
+    const updated = await this.prisma.$transaction(
       async (tx) => {
-        await tx.gymSettings.upsert({
+        const saved = await tx.gymSettings.upsert({
           where: { id: 1 },
           create: { id: 1, ...data },
           update: data,
@@ -320,6 +481,9 @@ export class SettingsController {
                 gstEnabled: data.gstEnabled,
                 pricesIncludeGst: data.pricesIncludeGst,
                 showLogo: data.showLogo,
+                ...(dto.logoSizePercent !== undefined
+                  ? { logoSizePercent: dto.logoSizePercent }
+                  : {}),
                 ...(dto.paperWidthMm !== undefined
                   ? { paperWidthMm: dto.paperWidthMm }
                   : {}),
@@ -328,10 +492,25 @@ export class SettingsController {
             tx,
           );
         }
+        return saved;
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
-    return this.getWithAssets();
+    const txMs = performance.now() - txStart;
+    const assetsStart = performance.now();
+    const formatted = await this.formatSettingsWithAssets(updated);
+    if (DEV_PERF_LOGS) {
+      const assetsMs = performance.now() - assetsStart;
+      const totalMs = performance.now() - totalStart;
+      if (totalMs >= 250) {
+        const pool = this.prisma.poolStats();
+        const reqPrefix = req?.requestId ? `[${req.requestId}] ` : '';
+        this.log.debug(
+          `${reqPrefix}PUT /settings gstCheck=${gstCheckMs.toFixed(1)}ms tx=${txMs.toFixed(1)}ms assets=${assetsMs.toFixed(1)}ms total=${totalMs.toFixed(1)}ms pool=${pool.totalCount}/${pool.idleCount}/${pool.waitingCount}`,
+        );
+      }
+    }
+    return formatted;
   }
 
   /** Updates default receipt thermal paper width (80 / 100 / 120 mm) for future receipts. */
@@ -670,17 +849,22 @@ export class AdminAssetsController {
   async upload(
     @Query() query: AssetKindQuery,
     @Body() body: Buffer,
-    @Req() req?: AuthenticatedRequest,
+    @Req() req?: AuthenticatedRequest & RequestWithId,
   ) {
+    const totalStart = performance.now();
+    const validateStart = performance.now();
     const validated = await this.storage.validateImage(body, {
       stripMetadata: true,
     });
-    const settings = await this.prisma.gymSettings.findUnique({
-      where: { id: 1 },
-      select: { id: true },
-    });
-    if (!settings) {
-      throw new ConflictException('Save business details before uploading');
+    const validateMs = performance.now() - validateStart;
+    if (this.storage.usesObjectStorage) {
+      const settings = await this.prisma.gymSettings.findUnique({
+        where: { id: 1 },
+        select: { id: true },
+      });
+      if (!settings) {
+        throw new ConflictException('Save business details before uploading');
+      }
     }
     const stored = await this.storage.putObject(
       query.kind,
@@ -688,6 +872,7 @@ export class AdminAssetsController {
       validated.contentType,
       validated.buffer,
     );
+    const dbStart = performance.now();
     const actor = req?.admin;
     let asset: {
       id: string;
@@ -755,7 +940,21 @@ export class AdminAssetsController {
           this.log.warn('Failed to clean up orphaned object after DB error');
         });
       }
+      if (isPrismaError(e, 'P2025')) {
+        throw new ConflictException('Save business details before uploading');
+      }
       throw e;
+    }
+    if (DEV_PERF_LOGS) {
+      const dbMs = performance.now() - dbStart;
+      const totalMs = performance.now() - totalStart;
+      if (totalMs >= 250) {
+        const pool = this.prisma.poolStats();
+        const reqPrefix = req?.requestId ? `[${req.requestId}] ` : '';
+        this.log.debug(
+          `${reqPrefix}POST /admin/assets bytes=${validated.sizeBytes} validate=${validateMs.toFixed(1)}ms db=${dbMs.toFixed(1)}ms total=${totalMs.toFixed(1)}ms pool=${pool.totalCount}/${pool.idleCount}/${pool.waitingCount}`,
+        );
+      }
     }
     return {
       ...asset,

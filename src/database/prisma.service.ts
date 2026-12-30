@@ -360,9 +360,11 @@ export const POOL_CONFIG = {
   max: Math.min(20, Math.max(2, Number(process.env.PG_POOL_MAX) || 5)),
   // 15 s covers Neon serverless cold wake-up + TLS verify-full + SCRAM handshake.
   connectionTimeoutMillis: 15_000,
-  // 15 s closes idle sockets in pg.Pool before Neon/NAT silently resets them (30-60 s),
-  // eliminating idle ECONNRESET drops while keeping Neon -pooler warm during active bursts.
-  idleTimeoutMillis: 15_000,
+  // 60 s keeps warm TLS/SCRAM sockets alive across normal user pauses (Neon -pooler
+  // allows 901 backend connections with server tcp_keepalives_idle=60s, while client TCP
+  // keepalive probes start at 5 s and maxLifetimeSeconds=180 recycles older sockets).
+  // Scales back to 0 sockets (default min=0) after 60 s idle so Neon can auto-suspend.
+  idleTimeoutMillis: 60_000,
   maxLifetimeSeconds: 180,
   allowExitOnIdle: false,
   keepAlive: true,
@@ -380,6 +382,32 @@ export function createPgPool(connectionString: string): pg.Pool {
 
 const SCHEMA_READY_TTL_MS = 60_000;
 
+function isMissingMigrationHistoryError(e: unknown): boolean {
+  const info = inspectConnectionError(e);
+  if (
+    info?.category === 'schema_not_ready' &&
+    info.tag === 'TableDoesNotExist'
+  ) {
+    return true;
+  }
+  if (info?.tag === '42P01') return true;
+  const err = e as {
+    code?: unknown;
+    originalCode?: unknown;
+    meta?: { driverAdapterError?: { cause?: { originalCode?: unknown } } };
+  } | null;
+  const code =
+    typeof err?.originalCode === 'string'
+      ? err.originalCode
+      : typeof err?.meta?.driverAdapterError?.cause?.originalCode === 'string'
+        ? err.meta.driverAdapterError.cause.originalCode
+        : typeof err?.code === 'string'
+          ? err.code
+          : undefined;
+  // 3F000 = invalid_schema_name when the target schema has not been created yet.
+  return code === '3F000';
+}
+
 @Injectable()
 export class PrismaService
   extends PrismaClient
@@ -390,6 +418,7 @@ export class PrismaService
   private shuttingDown = false;
   private shutdownPromise: Promise<void> | null = null;
   private schemaReadyUntil = 0;
+  private schemaPingInFlight: Promise<void> | null = null;
   private schemaProbeInFlight: Promise<{ ready: boolean; pending: string[] }> | null = null;
 
   get isShuttingDown(): boolean {
@@ -452,67 +481,145 @@ export class PrismaService
     }
   }
 
+  private async querySchemaReadiness(
+    source: 'health' | 'startup' | 'other',
+  ): Promise<{ ready: boolean; pending: string[] }> {
+    const probeStart = performance.now();
+    let applied: string[];
+    let found = true;
+    try {
+      applied = (
+        await this.$queryRaw<{ name: string }[]>`
+          SELECT migration_name AS name FROM ${Prisma.raw(`"${DB_SCHEMA}"._prisma_migrations`)}
+          WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`
+      ).map((r) => r.name);
+    } catch (e) {
+      if (!isMissingMigrationHistoryError(e)) {
+        this.schemaReadyUntil = 0;
+        throw e;
+      }
+      found = false;
+      applied = [];
+    }
+    const pending = MIGRATIONS.filter((m) => !applied.includes(m));
+    const ready = found && !pending.length;
+    this.schemaReadyUntil = ready ? Date.now() + SCHEMA_READY_TTL_MS : 0;
+    if (process.env.NODE_ENV !== 'production') {
+      const probeMs = performance.now() - probeStart;
+      if (probeMs >= 250) {
+        const p = this.poolStats();
+        this.log.debug(
+          `schemaStatus full=${probeMs.toFixed(1)}ms source=${source} ready=${ready} pool=${p.totalCount}/${p.idleCount}/${p.waitingCount}`,
+        );
+      }
+    }
+    return { ready, pending };
+  }
+
+  private runSchemaPingOnce(
+    source: 'health' | 'startup' | 'other',
+  ): Promise<void> {
+    if (this.schemaPingInFlight) {
+      const joinStart = performance.now();
+      return this.schemaPingInFlight.then(() => {
+        if (process.env.NODE_ENV !== 'production') {
+          const waitMs = performance.now() - joinStart;
+          if (waitMs >= 250) {
+            const p = this.poolStats();
+            this.log.debug(
+              `schemaStatus ping=${waitMs.toFixed(1)}ms source=${source} coalesced=true pool=${p.totalCount}/${p.idleCount}/${p.waitingCount}`,
+            );
+          }
+        }
+      });
+    }
+    const pingStart = performance.now();
+    const run = this.$queryRaw`SELECT 1`
+      .then(() => {
+        if (process.env.NODE_ENV !== 'production') {
+          const pingMs = performance.now() - pingStart;
+          if (pingMs >= 250) {
+            const p = this.poolStats();
+            this.log.debug(
+              `schemaStatus ping=${pingMs.toFixed(1)}ms source=${source} coalesced=false pool=${p.totalCount}/${p.idleCount}/${p.waitingCount}`,
+            );
+          }
+        }
+      })
+      .catch((e) => {
+        this.schemaReadyUntil = 0;
+        throw e;
+      })
+      .finally(() => {
+        if (this.schemaPingInFlight === run) {
+          this.schemaPingInFlight = null;
+        }
+      });
+    this.schemaPingInFlight = run;
+    return run;
+  }
+
+  private runSchemaProbeOnce(
+    source: 'health' | 'startup' | 'other',
+  ): Promise<{ ready: boolean; pending: string[] }> {
+    if (this.schemaProbeInFlight) {
+      const joinStart = performance.now();
+      return this.schemaProbeInFlight.then((result) => {
+        if (process.env.NODE_ENV !== 'production') {
+          const waitMs = performance.now() - joinStart;
+          if (waitMs >= 250) {
+            const p = this.poolStats();
+            this.log.debug(
+              `schemaStatus full=${waitMs.toFixed(1)}ms source=${source} coalesced=true ready=${result.ready} pool=${p.totalCount}/${p.idleCount}/${p.waitingCount}`,
+            );
+          }
+        }
+        return result;
+      });
+    }
+
+    const run = this.querySchemaReadiness(source)
+      .catch((err) => {
+        this.schemaReadyUntil = 0;
+        throw err;
+      })
+      .finally(() => {
+        if (this.schemaProbeInFlight === run) {
+          this.schemaProbeInFlight = null;
+        }
+      });
+
+    this.schemaProbeInFlight = run;
+    return run;
+  }
+
   /**
    * Whether every migration of this build is applied. Throws when the database is unreachable.
    * When schema was recently verified ready (within 60s), verifies live DB connectivity with
-   * a lightweight `SELECT 1` instead of re-scanning `_prisma_migrations`. Never caches failures
-   * or unready states.
+   * a lightweight `SELECT 1` instead of scanning `_prisma_migrations`. Never caches failures
+   * or unready states. Coalesces concurrent single-attempt probes across startupCheck and
+   * health checks while keeping retry backoff loops outside the shared in-flight promise so
+   * `retries: 0` health probes still fail fast.
    */
   async schemaStatus(options: { retries?: number; force?: boolean } = {}) {
     const retries = options.retries ?? 2;
     const force = options.force ?? false;
+    const source: 'health' | 'startup' | 'other' = force
+      ? 'other'
+      : retries === 0
+        ? 'health'
+        : 'startup';
 
     if (!force && Date.now() < this.schemaReadyUntil) {
-      try {
-        await this.withRetry(() => this.$queryRaw`SELECT 1`, retries);
-        return { ready: true, pending: [] as string[] };
-      } catch (e) {
-        this.schemaReadyUntil = 0;
-        throw e;
-      }
+      await this.withRetry(() => this.runSchemaPingOnce(source), retries);
+      return { ready: true, pending: [] as string[] };
     }
 
-    // Only coalesce fast-fail health probes (retries === 0) so /health never stalls behind startupCheck retries.
-    const canCoalesce = !force && retries === 0;
-    if (canCoalesce && this.schemaProbeInFlight) {
-      return this.schemaProbeInFlight;
+    if (force) {
+      return this.withRetry(() => this.querySchemaReadiness(source), retries);
     }
 
-    const run = this.withRetry(async () => {
-      const history = `${DB_SCHEMA}._prisma_migrations`;
-      const [{ found }] = await this.$queryRaw<{ found: boolean }[]>`
-        SELECT to_regclass(${history}) IS NOT NULL AS found`;
-      const applied = found
-        ? (
-            await this.$queryRaw<{ name: string }[]>`
-              SELECT migration_name AS name FROM ${Prisma.raw(`"${DB_SCHEMA}"._prisma_migrations`)}
-              WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL`
-          ).map((r) => r.name)
-        : [];
-      const pending = MIGRATIONS.filter((m) => !applied.includes(m));
-      const ready = found && !pending.length;
-      if (ready) {
-        this.schemaReadyUntil = Date.now() + SCHEMA_READY_TTL_MS;
-      } else {
-        this.schemaReadyUntil = 0;
-      }
-      return { ready, pending };
-    }, retries).then(
-      (result) => result,
-      (err) => {
-        this.schemaReadyUntil = 0;
-        throw err;
-      },
-    ).finally(() => {
-      if (this.schemaProbeInFlight === run) {
-        this.schemaProbeInFlight = null;
-      }
-    });
-
-    if (canCoalesce) {
-      this.schemaProbeInFlight = run;
-    }
-    return run;
+    return this.withRetry(() => this.runSchemaProbeOnce(source), retries);
   }
 
   /** Checked once at start, so a missing or shared database is reported plainly, not only as failing requests. */
@@ -529,6 +636,8 @@ export class PrismaService
             pending.length ? `migrations not applied: ${pending.join(', ')}` : 'no migration history'
           }). Requests that need it answer 503. Apply the migrations to the dedicated database (docs/DEPLOYMENT.md).`,
         );
+      } else {
+        this.log.log('Database schema ready');
       }
       const others = await this.withRetry(() =>
         this.$queryRaw<{ schema: string; tables: number }[]>`

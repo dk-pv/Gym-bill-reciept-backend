@@ -2,6 +2,10 @@ import { addDurationYmd } from '../receipts/numbering.js';
 import {
   buildSequentialSchedule,
   classifyPeriodStatus,
+  formatYmdDisplay,
+  isValidYmdDate,
+  parseYmdUtc,
+  periodsOverlap,
   resetMembershipSyncCache,
   resolveScheduleAnchor,
   syncAllMemberMemberships,
@@ -149,5 +153,27 @@ describe('membership scheduling', () => {
       ['2024-02-29', '2024-03-29', 'UPCOMING'],
       ['2024-03-29', '2024-04-29', 'UPCOMING'],
     ]);
+  });
+
+  it('validates strict YYYY-MM-DD dates and detects half-open interval overlaps accurately', () => {
+    expect(isValidYmdDate('2027-01-01')).toBe(true);
+    expect(isValidYmdDate('2024-02-29')).toBe(true);
+    expect(isValidYmdDate('2026-02-29')).toBe(false);
+    expect(isValidYmdDate('2026-02-30')).toBe(false);
+    expect(isValidYmdDate('2027-13-01')).toBe(false);
+    expect(isValidYmdDate('01-01-2027')).toBe(false);
+    expect(isValidYmdDate('')).toBe(false);
+    expect(parseYmdUtc('2027-01-01').toISOString()).toBe('2027-01-01T00:00:00.000Z');
+    expect(formatYmdDisplay('2027-01-01')).toBe('01/01/2027');
+
+    // Exact half-open boundary [2027-01-01, 2027-02-01) and [2027-02-01, 2027-03-01) do NOT overlap.
+    expect(periodsOverlap('2027-01-01', '2027-02-01', '2027-02-01', '2027-03-01')).toBe(false);
+    expect(periodsOverlap('2027-02-01', '2027-03-01', '2027-01-01', '2027-02-01')).toBe(false);
+    // Partial and contained overlaps ARE detected.
+    expect(periodsOverlap('2027-01-01', '2027-02-01', '2027-01-15', '2027-02-15')).toBe(true);
+    expect(periodsOverlap('2027-01-01', '2027-04-01', '2027-02-01', '2027-03-01')).toBe(true);
+    // Legacy single-day period [d, d] occupies [d, d+1).
+    expect(periodsOverlap('2027-01-10', '2027-01-10', '2027-01-10', '2027-02-10')).toBe(true);
+    expect(periodsOverlap('2027-01-10', '2027-01-10', '2027-01-11', '2027-02-11')).toBe(false);
   });
 });

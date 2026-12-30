@@ -1,11 +1,18 @@
 import { inflateSync } from 'node:zlib';
+import sharp from 'sharp';
 import { Decimal } from '../common/money.js';
 import {
   fontRuns,
   receiptTextProblem,
   unsupportedCharacters,
 } from './receipt-fonts.js';
-import { layoutReceipt, renderReceiptPdf, type Page, type Prim } from './receipt-pdf.js';
+import {
+  layoutReceipt,
+  renderReceiptPdf,
+  resolveLogoSizePercent,
+  type Page,
+  type Prim,
+} from './receipt-pdf.js';
 import type { ReceiptDetail } from './receipts.service.js';
 
 const D = (v: string | number) => new Decimal(v);
@@ -211,6 +218,28 @@ describe('receipt PDF layout', () => {
     }
     // Not printed, as on the reference receipt: it stays in the database, file name and Sheet.
     expect(lines.filter((l) => l.includes('BNB/26-27/00042'))).toEqual([]);
+    // Legacy receipts without membershipStart omit the MEMBERSHIP START line.
+    expect(lines.some((l) => l.startsWith('MEMBERSHIP START:'))).toBe(false);
+  });
+
+  it('prints actual Receipt Date separately from Membership Start Date and Membership Valid Thru', async () => {
+    const backdated = receipt({
+      issuedAt: new Date('2027-01-15T06:00:00Z'), // 15/01/2027 11:30:00 AM IST
+      membershipStart: new Date('2027-01-01T00:00:00Z'),
+      membershipEnd: new Date('2027-02-01T00:00:00Z'),
+    });
+    for (const format of ['thermal', 'a4'] as const) {
+      const pages = layoutReceipt(backdated, format);
+      expectClean(pages);
+      const lines = pages.flatMap((p) => texts(p).map((t) => t.text));
+      expect(lines).toContain('DATE: 15/01/2027');
+      const startIdx = lines.indexOf('MEMBERSHIP START: 01/01/2027');
+      const endIdx = lines.indexOf('MEMBERSHIP VALID THRU: 01/02/2027');
+      expect(startIdx).toBeGreaterThan(-1);
+      expect(endIdx).toBe(startIdx + 1);
+    }
+    const pdf = await renderReceiptPdf(backdated, 'thermal');
+    expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
   });
 
   it('prints "Customer: -" for product-only receipts without customer details', () => {
@@ -511,5 +540,185 @@ describe('receipt fonts', () => {
     await expect(
       renderReceiptPdf(receipt(), 'thermal', Buffer.from('not-a-valid-image')),
     ).rejects.toThrow();
+  });
+
+  it('embeds actual receipt fonts (no Helvetica fallback) for English, bold, numbers, rupee, Malayalam, and Tamil', async () => {
+    const sample = receipt({
+      memberName: 'അരുൺ / அருண் (Sample Member)',
+      membershipType: 'Monthly ₹1500.00',
+      items: [item(1, 'Personal Training 12 Sessions', '1200.50', 1)],
+      subtotal: D('1200.50'),
+      total: D('1200.50'),
+      amountReceived: D('1500.00'),
+      changeDue: D('299.50'),
+    });
+    const pdf = await renderReceiptPdf(sample, 'thermal');
+    const latin = pdf.toString('latin1');
+    expect(latin.startsWith('%PDF-')).toBe(true);
+    expect(latin).toContain('/FontFile2');
+    expect(latin).toContain('NotoSans');
+    expect(latin).toContain('NotoSansMalayalam');
+    expect(latin).toContain('NotoSansTamil');
+    expect(latin).not.toMatch(/\/BaseFont\s*\/Helvetica\b/);
+
+    // Verify Malayalam and Tamil lines preserve ActualText for copy/search.
+    const content = [...latin.matchAll(/stream\r?\n([\s\S]*?)\r?\nendstream/g)]
+      .map((m) => {
+        try {
+          return inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1');
+        } catch {
+          return '';
+        }
+      })
+      .join('');
+    expect(content).toContain('/ActualText (');
+  });
+
+  it('uses the uploaded logo as primary heading, hides duplicate brand text, and scales logos safely preserving aspect ratio', async () => {
+    const makePng = (width: number, height: number) =>
+      sharp({
+        create: {
+          width,
+          height,
+          channels: 4,
+          background: { r: 81, g: 70, b: 63, alpha: 1 },
+        },
+      })
+        .png()
+        .toBuffer();
+
+    const wide = await makePng(400, 100);
+    const square = await makePng(200, 200);
+    const tall = await makePng(100, 400);
+    const mm = 72 / 25.4;
+    const inner80 = (80 - 2 * 5.5) * mm;
+
+    expect(resolveLogoSizePercent(undefined)).toBe(100);
+    expect(resolveLogoSizePercent(20)).toBe(50);
+    expect(resolveLogoSizePercent(250)).toBe(180);
+
+    // 1. Default size (100%) with logo enabled hides duplicate "— BAR N BOX —".
+    const defaultPage = layoutReceipt(
+      receipt({
+        paperWidthMm: 80,
+        issuer: {
+          ...(receipt().issuer as Record<string, unknown>),
+          showLogo: true,
+          receiptHeading: 'BAR N BOX',
+        },
+      }),
+      'thermal',
+      square,
+    )[0];
+    expectClean([defaultPage]);
+    const defaultImg = defaultPage.prims.find((p) => p.t === 'image')!;
+    expect(texts(defaultPage).some((t) => t.text.includes('BAR N BOX'))).toBe(false);
+    expect(defaultImg.w / defaultImg.h).toBeCloseTo(1, 2);
+    expect(defaultImg.x + defaultImg.w / 2).toBeCloseTo(defaultPage.width / 2, 1);
+
+    // 2. Increased (180%, clamped from 250) stays within printable width; decreased (50%) shrinks cleanly.
+    const bigPage = layoutReceipt(
+      receipt({
+        paperWidthMm: 80,
+        issuer: {
+          ...(receipt().issuer as Record<string, unknown>),
+          showLogo: true,
+          logoSizePercent: 250,
+        },
+      }),
+      'thermal',
+      wide,
+    )[0];
+    const smallPage = layoutReceipt(
+      receipt({
+        paperWidthMm: 80,
+        issuer: {
+          ...(receipt().issuer as Record<string, unknown>),
+          showLogo: true,
+          logoSizePercent: 50,
+        },
+      }),
+      'thermal',
+      wide,
+    )[0];
+    const bigImg = bigPage.prims.find((p) => p.t === 'image')!;
+    const smallImg = smallPage.prims.find((p) => p.t === 'image')!;
+    expect(bigImg.w).toBeLessThanOrEqual(inner80 + 0.01);
+    expect(bigImg.w).toBeGreaterThan(smallImg.w);
+    expect(bigImg.w / bigImg.h).toBeCloseTo(4, 2);
+    expect(smallImg.w / smallImg.h).toBeCloseTo(4, 2);
+    expectClean([bigPage, smallPage]);
+
+    // 3. Tall aspect ratio preserves ratio & centers cleanly.
+    const tallPage = layoutReceipt(
+      receipt({
+        paperWidthMm: 80,
+        issuer: {
+          ...(receipt().issuer as Record<string, unknown>),
+          showLogo: true,
+          logoSizePercent: 140,
+        },
+      }),
+      'thermal',
+      tall,
+    )[0];
+    const tallImg = tallPage.prims.find((p) => p.t === 'image')!;
+    expect(tallImg.w / tallImg.h).toBeCloseTo(0.25, 2);
+    expect(tallImg.x + tallImg.w / 2).toBeCloseTo(tallPage.width / 2, 1);
+    expectClean([tallPage]);
+
+    // 4. Logo disabled restores the text heading and omits the image.
+    const disabledPage = layoutReceipt(
+      receipt({
+        paperWidthMm: 80,
+        issuer: {
+          ...(receipt().issuer as Record<string, unknown>),
+          showLogo: false,
+        },
+      }),
+      'thermal',
+      square,
+    )[0];
+    expect(disabledPage.prims.some((p) => p.t === 'image')).toBe(false);
+    expect(texts(disabledPage).map((t) => t.text)).toContain('— BAR N BOX —');
+
+    // 5. Custom non-brand heading prints with logo, without duplicating business name.
+    const customHeadingPage = layoutReceipt(
+      receipt({
+        paperWidthMm: 80,
+        issuer: {
+          ...(receipt().issuer as Record<string, unknown>),
+          showLogo: true,
+          receiptHeading: 'OFFICIAL RECEIPT',
+        },
+      }),
+      'thermal',
+      square,
+    )[0];
+    const customLines = texts(customHeadingPage).map((t) => t.text);
+    expect(customLines).toContain('— OFFICIAL RECEIPT —');
+    expect(customLines).not.toContain('BAR N BOX');
+
+    // 6. Long address, long footer, Malayalam, Tamil, rupee & large numbers on narrow 80 mm PDF.
+    const stress = receipt({
+      paperWidthMm: 80,
+      memberName: 'അരുൺ കുമാർ / அருண் குமார்',
+      items: [item(1, 'Annual Strength & Personal Training Package', '125000.50', 2)],
+      subtotal: D('250001.00'),
+      total: D('250001.00'),
+      amountReceived: D('260000.00'),
+      changeDue: D('9999.00'),
+      issuer: {
+        ...(receipt().issuer as Record<string, unknown>),
+        showLogo: true,
+        address: '506, Long Street Name Near Central Bus Stand, Meyyanur Main Road, Salem, Tamil Nadu - 636004',
+        receiptFooter: 'THANK YOU FOR TRAINING WITH US EVERY SINGLE DAY!\nKEEP PUSHING YOUR LIMITS!',
+        logoSizePercent: 130,
+      },
+    });
+    const stressPages = layoutReceipt(stress, 'thermal', wide);
+    expectClean(stressPages);
+    const stressPdf = await renderReceiptPdf(stress, 'thermal', wide);
+    expect(stressPdf.subarray(0, 5).toString()).toBe('%PDF-');
   });
 });

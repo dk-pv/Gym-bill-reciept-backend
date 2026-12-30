@@ -76,6 +76,27 @@ const PAPER_SPECS: Record<SupportedPaperWidth, PaperLayoutSpec> = {
   },
 };
 
+export const DEFAULT_LOGO_SIZE_PERCENT = 100;
+export const MIN_LOGO_SIZE_PERCENT = 50;
+export const MAX_LOGO_SIZE_PERCENT = 180;
+
+/** Clamps an optional logo size percentage safely while keeping 100% as the default. */
+export function resolveLogoSizePercent(value?: number | null): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_LOGO_SIZE_PERCENT;
+  }
+  return Math.min(
+    MAX_LOGO_SIZE_PERCENT,
+    Math.max(MIN_LOGO_SIZE_PERCENT, Math.round(value)),
+  );
+}
+
+const normalizeBrandLabel = (value: string) =>
+  value
+    .replace(/^[\s—–-]+|[\s—–-]+$/g, '')
+    .trim()
+    .toLowerCase();
+
 export function resolvePaperSpec(widthMm?: number | null): PaperLayoutSpec {
   if (widthMm === 80 || widthMm === 100 || widthMm === 120) {
     return PAPER_SPECS[widthMm];
@@ -306,9 +327,11 @@ function layoutKit(
     solid: () => line(SOLID_H, false),
     /** Blank space; like a divider, never at the top or foot of an A4 page. */
     gap: (rel = GAP_H): Block => ({ height: base * rel, prims: [] }),
-    image(data: Buffer): Block {
+    image(data: Buffer, logoSizePercent?: number | null): Block {
       const img = doc.openImage(data);
-      const [boxW, boxH] = [inner * 0.6, spec.logoMaxHeightPt * scale];
+      const sizeFactor = resolveLogoSizePercent(logoSizePercent) / 100;
+      const boxW = Math.min(inner, inner * 0.6 * sizeFactor);
+      const boxH = spec.logoMaxHeightPt * scale * sizeFactor;
       const k = Math.min(boxW / img.width, boxH / img.height);
       const [w, h] = [img.width * k, img.height * k];
       return {
@@ -353,12 +376,24 @@ function receiptBlocks(
       .map((l) => k.text(l, 'center', rel));
   const b: Block[] = [];
 
-  if (images.logo && issuer.showLogo !== false) b.push(k.image(images.logo));
+  const hasLogo = Boolean(images.logo && issuer.showLogo !== false);
+  if (hasLogo && images.logo) {
+    b.push(k.image(images.logo, issuer.logoSizePercent));
+  }
   if (images.headerImage) b.push(k.image(images.headerImage));
-  const heading = issuer.receiptHeading?.trim() || issuer.businessName;
-  b.push(k.text(`— ${heading} —`, 'center', TITLE, true));
-  if (issuer.receiptHeading?.trim() && issuer.receiptHeading.trim() !== issuer.businessName) {
-    b.push(k.text(issuer.businessName, 'center', 1));
+  const trimmedHeading = issuer.receiptHeading?.trim() ?? '';
+  const trimmedBusiness = issuer.businessName.trim();
+  const headingMatchesBrand =
+    !trimmedHeading ||
+    normalizeBrandLabel(trimmedHeading) === normalizeBrandLabel(trimmedBusiness);
+  if (!hasLogo) {
+    b.push(k.text(`— ${trimmedHeading || trimmedBusiness} —`, 'center', TITLE, true));
+    if (trimmedHeading && !headingMatchesBrand) {
+      b.push(k.text(trimmedBusiness, 'center', 1));
+    }
+  } else if (trimmedHeading && !headingMatchesBrand) {
+    // Logo is the primary brand identity; omit duplicate business-name heading and subline.
+    b.push(k.text(`— ${trimmedHeading} —`, 'center', TITLE, true));
   }
   b.push(...lines(issuer.address));
   const locationLine = [
@@ -486,14 +521,22 @@ function receiptBlocks(
     r.items.every((item) =>
       Boolean(item.ptSections && item.ptDurationMonths && item.ptRatePerSection),
     ) &&
+    !r.membershipStart &&
     !r.membershipEnd;
   if (!isPtOnlyReceipt) {
     b.push(k.gap());
     const validityLabel = issuer.validityLabel?.trim() || 'MEMBERSHIP VALID THRU';
-    b.push(
+    const membershipLines: Block[] = [];
+    if (r.membershipStart) {
+      membershipLines.push(k.text(`MEMBERSHIP START: ${day(r.membershipStart)}`));
+    }
+    membershipLines.push(
       k.text(
         `${validityLabel}: ${r.membershipEnd ? day(r.membershipEnd) : '-'}`,
       ),
+    );
+    b.push(
+      membershipLines.length > 1 ? k.stack(membershipLines) : membershipLines[0],
     );
   }
   b.push(k.gap());

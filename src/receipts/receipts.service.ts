@@ -22,7 +22,10 @@ import { calculateReceipt } from './calculator.js';
 import { StorageService } from '../storage/storage.service.js';
 import {
   buildSequentialSchedule,
-  classifyPeriodStatus,
+  formatYmdDisplay,
+  isValidYmdDate,
+  parseYmdUtc,
+  periodsOverlap,
   resolveScheduleAnchor,
   syncAllMemberMemberships,
   syncMemberMembershipState,
@@ -70,6 +73,7 @@ export interface Issuer {
   validityLabel?: string | null;
   thankYouMessage?: string | null;
   showLogo?: boolean;
+  logoSizePercent?: number | null;
   /** Key of the logo in the logos table (rows there never change). */
   logoSha256: string | null;
   logoAssetId?: string | null;
@@ -107,6 +111,7 @@ const toIssuer = (settings: SettingsWithAssets): Issuer => ({
   validityLabel: settings.validityLabel,
   thankYouMessage: settings.thankYouMessage,
   showLogo: settings.showLogo,
+  logoSizePercent: settings.logoSizePercent ?? 100,
   logoSha256: settings.logoSha256,
   logoAssetId: settings.logoAssetId,
   logoUrl:
@@ -258,6 +263,13 @@ export class ReceiptsService {
         'Please add at least one plan or product to the receipt.',
       );
     }
+    if (dto.membershipStart !== undefined && dto.membershipStart !== null) {
+      if (!isValidYmdDate(dto.membershipStart)) {
+        throw new BadRequestException(
+          'Membership Start Date is not a valid calendar date.',
+        );
+      }
+    }
     if (
       dto.membershipStart &&
       dto.membershipEnd &&
@@ -378,16 +390,26 @@ export class ReceiptsService {
           const issuedAt = new Date();
           const todayYmd = istDate(issuedAt);
 
+          if (
+            dto.membershipStart !== undefined &&
+            dto.membershipStart !== null &&
+            dto.membershipStart > todayYmd
+          ) {
+            throw new BadRequestException(
+              'Membership Start Date cannot be in the future.',
+            );
+          }
+
           if (reissue) {
             const originalReceipt = await this.voidForReissue(
               tx,
               reissue,
               admin,
             );
-            const activePeriodsToCancel = await tx.membershipHistory.findMany({
+            const periodsToCancel = await tx.membershipHistory.findMany({
               where: {
                 receiptId: reissue.originalId,
-                status: { in: ['ACTIVE', 'UPCOMING'] },
+                status: { in: ['ACTIVE', 'UPCOMING', 'EXPIRED'] },
               },
               select: {
                 id: true,
@@ -397,10 +419,10 @@ export class ReceiptsService {
                 expiryDate: true,
               },
             });
-            if (activePeriodsToCancel.length > 0) {
+            if (periodsToCancel.length > 0) {
               await tx.membershipHistory.updateMany({
                 where: {
-                  id: { in: activePeriodsToCancel.map((p) => p.id) },
+                  id: { in: periodsToCancel.map((p) => p.id) },
                 },
                 data: { status: 'CANCELLED' },
               });
@@ -408,9 +430,9 @@ export class ReceiptsService {
               // so subsequent scheduling (or a product-only reissue) cannot keep a phantom expiry.
               const cancelledByMember = new Map<
                 string,
-                typeof activePeriodsToCancel
+                typeof periodsToCancel
               >();
-              for (const p of activePeriodsToCancel) {
+              for (const p of periodsToCancel) {
                 const list = cancelledByMember.get(p.memberId) ?? [];
                 list.push(p);
                 cancelledByMember.set(p.memberId, list);
@@ -516,45 +538,64 @@ export class ReceiptsService {
               where: { id: linkedMember.id },
               select: { membershipExpiryDate: true },
             });
-            const queuedPeriods = await tx.membershipHistory.findMany({
+            const existingPeriods = await tx.membershipHistory.findMany({
               where: {
                 memberId: linkedMember.id,
-                status: { in: ['ACTIVE', 'UPCOMING'] },
+                status: { not: 'CANCELLED' },
+                startDate: { not: null },
                 expiryDate: { not: null },
               },
-              select: { expiryDate: true },
+              select: { status: true, startDate: true, expiryDate: true },
             });
-            const anchorYmd = resolveScheduleAnchor(todayYmd, [
+            const queuedPeriods = existingPeriods.filter(
+              (p) => p.status === 'ACTIVE' || p.status === 'UPCOMING',
+            );
+            const sequentialAnchorYmd = resolveScheduleAnchor(todayYmd, [
               ymdOf(memberDates?.membershipExpiryDate),
               ...queuedPeriods.map((p) => ymdOf(p.expiryDate)),
             ]);
+            // Preserve sequential scheduling: never allow a chosen start date to
+            // override or overlap an existing ACTIVE or UPCOMING membership.
+            const anchorYmd =
+              sequentialAnchorYmd > todayYmd
+                ? sequentialAnchorYmd
+                : (dto.membershipStart ?? todayYmd);
             scheduledPeriods = buildSequentialSchedule(
               anchorYmd,
               fixedUnits,
               todayYmd,
             );
+            for (const sp of scheduledPeriods) {
+              for (const existing of existingPeriods) {
+                const exStart = ymdOf(existing.startDate);
+                const exExpiry = ymdOf(existing.expiryDate);
+                if (
+                  exStart &&
+                  exExpiry &&
+                  periodsOverlap(sp.startYmd, sp.expiryYmd, exStart, exExpiry)
+                ) {
+                  throw new ConflictException(
+                    `Selected Membership Start Date overlaps an existing membership period (${formatYmdDisplay(exStart)} – ${formatYmdDisplay(exExpiry)}).`,
+                  );
+                }
+              }
+            }
           }
 
+          // Never trust client-provided membershipEnd; product-only, custom-only,
+          // and PT-only receipts never record membership dates or create history.
           const effectivePlan = isPtOnly
             ? null
             : (linkedPlan ?? scheduledPeriods[0]?.plan.plan ?? null);
-          const membershipStart = isPtOnly
-            ? null
-            : scheduledPeriods.length
-              ? new Date(scheduledPeriods[0].startYmd)
-              : dto.membershipStart
-                ? new Date(dto.membershipStart)
-                : null;
-          const membershipEnd = isPtOnly
-            ? null
-            : scheduledPeriods.length
-              ? new Date(scheduledPeriods[scheduledPeriods.length - 1].expiryYmd)
-              : dto.membershipEnd
-                ? new Date(dto.membershipEnd)
-                : null;
-          const hasMembership = Boolean(
-            !isPtOnly && (effectivePlan || membershipStart || membershipEnd),
-          );
+          const membershipStart =
+            !isPtOnly && scheduledPeriods.length > 0
+              ? parseYmdUtc(scheduledPeriods[0].startYmd)
+              : null;
+          const membershipEnd =
+            !isPtOnly && scheduledPeriods.length > 0
+              ? parseYmdUtc(scheduledPeriods[scheduledPeriods.length - 1].expiryYmd)
+              : null;
+          const hasMembership = Boolean(!isPtOnly && scheduledPeriods.length > 0);
           const membershipType = isPtOnly
             ? dto.membershipType?.trim() || 'Personal Training'
             : hasMembership || hasVariablePlan
@@ -645,60 +686,32 @@ export class ReceiptsService {
             ...DETAIL,
           });
 
-          if (linkedMember) {
-            if (scheduledPeriods.length > 0) {
-              const totalCount = scheduledPeriods.length;
-              const baseNote =
-                dto.notes?.trim() || `Receipt ${created.receiptNumber}`;
-              for (let i = 0; i < totalCount; i++) {
-                const sp = scheduledPeriods[i];
-                await tx.membershipHistory.create({
-                  data: {
-                    memberId: linkedMember.id,
-                    membershipPlanId: sp.plan.plan.id,
-                    planName: sp.plan.plan.name,
-                    planCode: sp.plan.plan.planCode,
-                    priceCharged: sp.plan.priceCharged,
-                    eventType: reissue ? 'RECEIPT_REISSUED' : 'RECEIPT',
-                    status: sp.status,
-                    startDate: new Date(sp.startYmd),
-                    expiryDate: new Date(sp.expiryYmd),
-                    receiptId: created.id,
-                    notes:
-                      totalCount > 1
-                        ? `${baseNote} (${i + 1}/${totalCount})`.slice(0, 300)
-                        : baseNote.slice(0, 300),
-                  },
-                });
-              }
-              await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
-            } else if (hasMembership) {
-              const startYmd = ymdOf(created.membershipStart);
-              const expiryYmd = ymdOf(created.membershipEnd);
+          if (linkedMember && scheduledPeriods.length > 0) {
+            const totalCount = scheduledPeriods.length;
+            const baseNote =
+              dto.notes?.trim() || `Receipt ${created.receiptNumber}`;
+            for (let i = 0; i < totalCount; i++) {
+              const sp = scheduledPeriods[i];
               await tx.membershipHistory.create({
                 data: {
                   memberId: linkedMember.id,
-                  membershipPlanId: effectivePlan?.id ?? null,
-                  planName:
-                    dto.membershipType?.trim() ||
-                    effectivePlan?.name ||
-                    lines[0]?.item.name ||
-                    'Membership',
-                  planCode: effectivePlan?.planCode ?? null,
-                  priceCharged: calc.total,
+                  membershipPlanId: sp.plan.plan.id,
+                  planName: sp.plan.plan.name,
+                  planCode: sp.plan.plan.planCode,
+                  priceCharged: sp.plan.priceCharged,
                   eventType: reissue ? 'RECEIPT_REISSUED' : 'RECEIPT',
-                  status: classifyPeriodStatus(startYmd, expiryYmd, todayYmd),
-                  startDate: created.membershipStart,
-                  expiryDate: created.membershipEnd,
+                  status: sp.status,
+                  startDate: parseYmdUtc(sp.startYmd),
+                  expiryDate: parseYmdUtc(sp.expiryYmd),
                   receiptId: created.id,
                   notes:
-                    dto.notes?.trim() || `Receipt ${created.receiptNumber}`,
+                    totalCount > 1
+                      ? `${baseNote} (${i + 1}/${totalCount})`.slice(0, 300)
+                      : baseNote.slice(0, 300),
                 },
               });
-              if (created.membershipStart || created.membershipEnd) {
-                await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
-              }
             }
+            await syncMemberMembershipState(tx, linkedMember.id, todayYmd);
           }
 
           if (admin) {

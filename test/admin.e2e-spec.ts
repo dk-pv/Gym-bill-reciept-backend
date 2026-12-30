@@ -875,4 +875,77 @@ describe('Admin auth, authorization, uploads, and management (e2e)', () => {
       .update({ where: { id: memberId }, data: { status: 'ARCHIVED', archivedAt: new Date() } })
       .catch(() => undefined);
   });
+
+  it('persists logoSizePercent (50-180, default 100), snapshots it onto receipts, and enforces admin RBAC', async () => {
+    const baseSettings = (await admin.get('/api/v1/settings').expect(200)).body as Record<string, unknown>;
+    expect(baseSettings.logoSizePercent).toBe(100);
+
+    const payload = (logoSizePercent: unknown) => ({
+      businessName: 'BAR N BOX',
+      address: '506, Meyyanur',
+      receiptPrefix: 'ADM',
+      gstEnabled: false,
+      pricesIncludeGst: true,
+      showLogo: true,
+      logoSizePercent,
+    });
+
+    // Reject out-of-range and fractional values.
+    await admin.put('/api/v1/settings').set(CSRF).send(payload(49)).expect(400);
+    await admin.put('/api/v1/settings').set(CSRF).send(payload(181)).expect(400);
+    await admin.put('/api/v1/settings').set(CSRF).send(payload(100.5)).expect(400);
+
+    // Upload a logo and verify persistence across 50%, 140%, 180%, and reset to 100%.
+    await admin
+      .post('/api/v1/admin/assets?kind=LOGO')
+      .set(CSRF)
+      .set('Content-Type', 'image/png')
+      .send(png())
+      .expect(201);
+
+    for (const size of [50, 140, 180]) {
+      const updated = await admin.put('/api/v1/settings').set(CSRF).send(payload(size)).expect(200);
+      expect(updated.body.logoSizePercent).toBe(size);
+      expect(updated.body.logoUrl).toMatch(/^\/assets\//);
+      const reloaded = await admin.get('/api/v1/settings').expect(200);
+      expect(reloaded.body.logoSizePercent).toBe(size);
+      expect(reloaded.body.logoUrl).toBe(updated.body.logoUrl);
+    }
+
+    // Snapshot onto a newly created receipt and export PDF cleanly at 140%.
+    await admin.put('/api/v1/settings').set(CSRF).send(payload(140)).expect(200);
+    const quote = await admin
+      .post('/api/v1/receipts/quote')
+      .set(CSRF)
+      .send({ items: [{ catalogueItemId: itemId, quantity: 1 }] })
+      .expect(200);
+    const created = await admin
+      .post('/api/v1/receipts')
+      .set(CSRF)
+      .set('Idempotency-Key', key())
+      .send({
+        memberId: testMemberId,
+        memberCode: 'ADM-0001',
+        memberName: 'Admin Test Member',
+        items: [{ catalogueItemId: itemId, quantity: 1 }],
+        paymentMethod: 'CASH',
+        amountReceived: quote.body.total,
+        quoteHash: quote.body.quoteHash,
+      })
+      .expect(201);
+    expect(created.body.issuer.logoSizePercent).toBe(140);
+    const pdfRes = await admin
+      .get(`/api/v1/receipts/${created.body.id}/pdf`)
+      .query({ format: 'thermal' })
+      .buffer(true)
+      .parse(binary)
+      .expect(200);
+    expect((pdfRes.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+    // Clean up logo and restore default 100%.
+    await admin.delete('/api/v1/admin/assets/LOGO').set(CSRF).expect(200);
+    const restored = await admin.put('/api/v1/settings').set(CSRF).send(payload(100)).expect(200);
+    expect(restored.body.logoSizePercent).toBe(100);
+    expect(restored.body.logoUrl).toBeNull();
+  });
 });

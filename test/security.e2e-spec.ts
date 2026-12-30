@@ -182,6 +182,7 @@ describe('Security without login (e2e)', () => {
     const api = client(app);
     const list = await api.get('/api/v1/fonts').expect(200);
     expect(list.body.mixcaseInstalled).toBe(false); // the licensed file is not in the repo
+    expect(list.body.mixcaseWebfontEnabled).toBe(false);
     const font = await api.get('/api/v1/fonts/noto-sans').expect(200);
     expect(font.headers['content-type']).toBe('font/ttf');
     expect(font.headers['cross-origin-resource-policy']).toBe('cross-origin');
@@ -841,28 +842,36 @@ describe('Security without login (e2e)', () => {
     const prisma = app.get(PrismaService);
     const secret = 'SENSITIVE_DB_DETAIL_DO_NOT_LEAK_999';
 
-    // P2002 -> 409 without leaking secret message
+    // P2002 -> 409 without leaking secret message (target only catalogue query, not auth guard query)
+    const origQueryRaw = prisma.$queryRaw.bind(prisma);
+    const errorsToThrow = [
+      new Prisma.PrismaClientKnownRequestError(secret, {
+        code: 'P2002',
+        clientVersion: '7.10.1',
+      }),
+      new Prisma.PrismaClientKnownRequestError(secret, {
+        code: 'P2025',
+        clientVersion: '7.10.1',
+      }),
+      new Prisma.PrismaClientKnownRequestError(secret, {
+        code: 'P2003',
+        clientVersion: '7.10.1',
+      }),
+      new Error(secret),
+    ];
+    let errorIdx = 0;
     const dupSpy = vi
-      .spyOn(prisma.catalogueItem, 'findMany')
-      .mockRejectedValueOnce(
-        new Prisma.PrismaClientKnownRequestError(secret, {
-          code: 'P2002',
-          clientVersion: '7.10.1',
-        }),
-      )
-      .mockRejectedValueOnce(
-        new Prisma.PrismaClientKnownRequestError(secret, {
-          code: 'P2025',
-          clientVersion: '7.10.1',
-        }),
-      )
-      .mockRejectedValueOnce(
-        new Prisma.PrismaClientKnownRequestError(secret, {
-          code: 'P2003',
-          clientVersion: '7.10.1',
-        }),
-      )
-      .mockRejectedValueOnce(new Error(secret));
+      .spyOn(prisma, '$queryRaw')
+      .mockImplementation(((
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ) => {
+        const sql = Array.isArray(strings) ? strings.join(' ') : '';
+        if (sql.includes('plan_duration_value') && errorIdx < errorsToThrow.length) {
+          return Promise.reject(errorsToThrow[errorIdx++]);
+        }
+        return origQueryRaw(strings, ...values);
+      }) as typeof prisma.$queryRaw);
     try {
       const r409 = await admin.get('/api/v1/catalogue').expect(409);
       expect(JSON.stringify(r409.body)).not.toContain(secret);

@@ -15,8 +15,42 @@ const PERIOD_STATUS_TYPE = Prisma.raw(
 );
 const MEMBER_STATUS_TYPE = Prisma.raw(`"${DB_SCHEMA}"."MemberStatus"`);
 
+export const YMD_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
 export function ymdOf(date: Date | null | undefined): string | null {
   return date ? date.toISOString().slice(0, 10) : null;
+}
+
+/** Validates a strict calendar date string ("YYYY-MM-DD"). */
+export function isValidYmdDate(value: string): boolean {
+  if (!YMD_DATE_PATTERN.test(value)) return false;
+  const d = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
+/** Parses a strict "YYYY-MM-DD" calendar date into UTC midnight. */
+export function parseYmdUtc(value: string): Date {
+  return new Date(`${value}T00:00:00.000Z`);
+}
+
+/** Formats "YYYY-MM-DD" as "DD/MM/YYYY" for user-facing error messages. */
+export function formatYmdDisplay(ymd: string): string {
+  return ymd.slice(0, 10).split('-').reverse().join('/');
+}
+
+/**
+ * Returns true when two half-open intervals [start, expiry) overlap.
+ * A legacy single-day manual period where start === expiry occupies [start, start + 1 day).
+ */
+export function periodsOverlap(
+  aStart: string,
+  aExpiry: string,
+  bStart: string,
+  bExpiry: string,
+): boolean {
+  const aEnd = aExpiry === aStart ? addDurationYmd(aStart, 1, 'DAYS') : aExpiry;
+  const bEnd = bExpiry === bStart ? addDurationYmd(bStart, 1, 'DAYS') : bExpiry;
+  return aStart < bEnd && bStart < aEnd;
 }
 
 /**
@@ -143,6 +177,8 @@ export async function syncMemberMembershipState(
   const upcomingIds: string[] = [];
   const activeIds: string[] = [];
   let activePeriod: (typeof periods)[number] | null = null;
+  let hasUpcoming = false;
+  let latestExpiredPeriod: (typeof periods)[number] | null = null;
 
   for (const p of periods) {
     const startYmd = ymdOf(p.startDate);
@@ -157,6 +193,22 @@ export async function syncMemberMembershipState(
     }
     if (desired === 'ACTIVE' && !activePeriod) {
       activePeriod = p;
+    } else if (desired === 'UPCOMING') {
+      hasUpcoming = true;
+    } else if (desired === 'EXPIRED' && expiryYmd && startYmd) {
+      const prevExp = latestExpiredPeriod
+        ? ymdOf(latestExpiredPeriod.expiryDate)
+        : null;
+      const prevStart = latestExpiredPeriod
+        ? ymdOf(latestExpiredPeriod.startDate)
+        : null;
+      if (
+        !latestExpiredPeriod ||
+        (prevExp !== null && expiryYmd > prevExp) ||
+        (expiryYmd === prevExp && prevStart !== null && startYmd >= prevStart)
+      ) {
+        latestExpiredPeriod = p;
+      }
     }
   }
 
@@ -207,15 +259,44 @@ export async function syncMemberMembershipState(
     return;
   }
 
-  // No active scheduled period: mark member EXPIRED if their stored expiry date has passed.
+  // No active scheduled period: reflect latest EXPIRED period (e.g. a backdated
+  // receipt whose term already ended) or mark member EXPIRED if stored expiry passed.
   const memberStartYmd = ymdOf(member.membershipStartDate);
   const memberExpiryYmd = ymdOf(member.membershipExpiryDate);
-  if (
+  const memberExpiryPassed = Boolean(
     memberExpiryYmd &&
-    classifyPeriodStatus(memberStartYmd, memberExpiryYmd, todayYmd) ===
-      'EXPIRED' &&
-    member.status !== 'EXPIRED'
-  ) {
+      classifyPeriodStatus(memberStartYmd, memberExpiryYmd, todayYmd) ===
+        'EXPIRED',
+  );
+  if (!hasUpcoming && latestExpiredPeriod && (!memberExpiryYmd || memberExpiryPassed)) {
+    const latestExpYmd = ymdOf(latestExpiredPeriod.expiryDate)!;
+    if (!memberExpiryYmd || latestExpYmd >= memberExpiryYmd) {
+      const nextPlanId = latestExpiredPeriod.membershipPlanId;
+      const nextPlanName = latestExpiredPeriod.planName;
+      const nextStart = latestExpiredPeriod.startDate;
+      const nextExpiry = latestExpiredPeriod.expiryDate;
+      const changed =
+        member.membershipPlanId !== nextPlanId ||
+        member.membershipPlanName !== nextPlanName ||
+        memberStartYmd !== ymdOf(nextStart) ||
+        memberExpiryYmd !== latestExpYmd ||
+        member.status !== 'EXPIRED';
+      if (changed) {
+        await db.member.update({
+          where: { id: memberId },
+          data: {
+            membershipPlanId: nextPlanId,
+            membershipPlanName: nextPlanName,
+            membershipStartDate: nextStart,
+            membershipExpiryDate: nextExpiry,
+            status: 'EXPIRED',
+          },
+        });
+      }
+      return;
+    }
+  }
+  if (memberExpiryPassed && member.status !== 'EXPIRED') {
     await db.member.update({
       where: { id: memberId },
       data: { status: 'EXPIRED' },

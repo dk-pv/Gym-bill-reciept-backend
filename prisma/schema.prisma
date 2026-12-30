@@ -184,6 +184,7 @@ model GymSettings {
   receiptAssetId     String?     @map("receipt_asset_id") @db.Uuid
   receiptAsset       MediaAsset? @relation("ReceiptAsset", fields: [receiptAssetId], references: [id])
   showLogo           Boolean     @default(true) @map("show_logo")
+  logoSizePercent    Int         @default(100) @map("logo_size_percent")
   receiptHeading     String?     @map("receipt_heading") @db.VarChar(120)
   receiptPrefix      String      @map("receipt_prefix") @db.VarChar(4)
   receiptFooter      String?     @map("receipt_footer") @db.VarChar(300)
