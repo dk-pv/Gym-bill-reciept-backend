@@ -2,6 +2,29 @@ import PDFDocument from 'pdfkit';
 import type { Decimal } from '../common/money.js';
 import type { Issuer, ReceiptDetail } from './receipts.service.js';
 import { fontRuns, RECEIPT_FONTS } from './receipt-fonts.js';
+import {
+  DEFAULT_LOGO_SIZE_PERCENT,
+  INK,
+  MAX_LOGO_SIZE_PERCENT,
+  MIN_LOGO_SIZE_PERCENT,
+  normalizeBrandLabel,
+  normalizeGstRateDisplay,
+  PAPER,
+  RECEIPT_DESIGN_SPEC,
+  resolveLogoSizePercent,
+  resolvePaperWidthMm,
+  type SupportedPaperWidth,
+} from './receipt-design-spec.js';
+
+export {
+  DEFAULT_LOGO_SIZE_PERCENT,
+  INK,
+  MAX_LOGO_SIZE_PERCENT,
+  MIN_LOGO_SIZE_PERCENT,
+  PAPER,
+  resolveLogoSizePercent,
+  type SupportedPaperWidth,
+};
 
 export type PdfFormat = 'a4' | 'thermal';
 
@@ -24,17 +47,11 @@ const normalizeImages = (
  * receipt 1.5x larger, centred, continuing on further pages between whole rows.
  */
 const MM = 72 / 25.4;
-const A4 = { width: 595.28, height: 841.89, margin: 15 * MM };
-/**
- * Measured from the client's reference receipt image (80 mm across): the paper colour (its
- * most common pixel), 5.5 mm margins, body text 8.4 pt in Noto Sans (the width of its longest
- * lines), the title 1.33x the body, and the spacing around dividers. Ink: a warm near-black
- * (the cores of its bold strokes).
- */
-export const PAPER = '#D8CCB4';
-export const INK = '#1E1A15';
-
-export type SupportedPaperWidth = 80 | 100 | 120;
+const A4 = {
+  width: RECEIPT_DESIGN_SPEC.a4.widthPt,
+  height: RECEIPT_DESIGN_SPEC.a4.heightPt,
+  margin: RECEIPT_DESIGN_SPEC.a4.marginMm * MM,
+};
 
 interface PaperLayoutSpec {
   widthMm: SupportedPaperWidth;
@@ -46,72 +63,37 @@ interface PaperLayoutSpec {
   a4Scale: number;
 }
 
-const PAPER_SPECS: Record<SupportedPaperWidth, PaperLayoutSpec> = {
-  80: {
-    widthMm: 80,
-    widthPt: 80 * MM,
-    paddingPt: 5.5 * MM,
-    baseSizePt: 8.4,
-    lineHeight: 1.6,
-    logoMaxHeightPt: 18 * MM,
-    a4Scale: 1.5,
-  },
-  100: {
-    widthMm: 100,
-    widthPt: 100 * MM,
-    paddingPt: 6.5 * MM,
-    baseSizePt: 9.0,
-    lineHeight: 1.58,
-    logoMaxHeightPt: 21 * MM,
-    a4Scale: 1.35,
-  },
-  120: {
-    widthMm: 120,
-    widthPt: 120 * MM,
-    paddingPt: 7.5 * MM,
-    baseSizePt: 9.6,
-    lineHeight: 1.55,
-    logoMaxHeightPt: 24 * MM,
-    a4Scale: 1.25,
-  },
+const toPaperSpec = (w: SupportedPaperWidth): PaperLayoutSpec => {
+  const p = RECEIPT_DESIGN_SPEC.papers[w];
+  return {
+    widthMm: p.widthMm,
+    widthPt: p.widthMm * MM,
+    paddingPt: p.paddingMm * MM,
+    baseSizePt: p.baseSizePt,
+    lineHeight: p.lineHeight,
+    logoMaxHeightPt: p.logoMaxHeightMm * MM,
+    a4Scale: p.a4Scale,
+  };
 };
 
-export const DEFAULT_LOGO_SIZE_PERCENT = 100;
-export const MIN_LOGO_SIZE_PERCENT = 50;
-export const MAX_LOGO_SIZE_PERCENT = 180;
-
-/** Clamps an optional logo size percentage safely while keeping 100% as the default. */
-export function resolveLogoSizePercent(value?: number | null): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return DEFAULT_LOGO_SIZE_PERCENT;
-  }
-  return Math.min(
-    MAX_LOGO_SIZE_PERCENT,
-    Math.max(MIN_LOGO_SIZE_PERCENT, Math.round(value)),
-  );
-}
-
-const normalizeBrandLabel = (value: string) =>
-  value
-    .replace(/^[\s—–-]+|[\s—–-]+$/g, '')
-    .trim()
-    .toLowerCase();
+const PAPER_SPECS: Record<SupportedPaperWidth, PaperLayoutSpec> = {
+  80: toPaperSpec(80),
+  100: toPaperSpec(100),
+  120: toPaperSpec(120),
+};
 
 export function resolvePaperSpec(widthMm?: number | null): PaperLayoutSpec {
-  if (widthMm === 80 || widthMm === 100 || widthMm === 120) {
-    return PAPER_SPECS[widthMm];
-  }
-  return PAPER_SPECS[100];
+  return PAPER_SPECS[resolvePaperWidthMm(widthMm)];
 }
 
-const TITLE = 1.33; // title size, in body sizes
+const TITLE = RECEIPT_DESIGN_SPEC.titleScale; // title size, in body sizes
 /** Block heights, in body sizes: a dashed divider, the solid line over TOTAL, a blank gap. */
-const RULE_H = 2.4;
-const SOLID_H = 0.7;
-const GAP_H = 1.1;
-const ITEM_GAP = 0.35;
+const RULE_H = RECEIPT_DESIGN_SPEC.ruleHeightEm;
+const SOLID_H = RECEIPT_DESIGN_SPEC.solidHeightEm;
+const GAP_H = RECEIPT_DESIGN_SPEC.gapHeightEm;
+const ITEM_GAP = RECEIPT_DESIGN_SPEC.itemGapEm;
 /** Mixcase and these Noto files have one weight: bold is drawn by stroking the outlines. */
-const BOLD_STROKE = 1 / 28; // of the font size; the preview uses the same (-webkit-text-stroke)
+const BOLD_STROKE = RECEIPT_DESIGN_SPEC.boldStrokeRatio; // of the font size; the preview uses the same (-webkit-text-stroke)
 
 // As on the reference receipt: ₹40350.00, without thousands separators.
 const INR = new Intl.NumberFormat('en-IN', {
@@ -190,8 +172,8 @@ export interface Page {
 }
 
 const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
-/** Where a word too long for its line may break (components/bnb-receipt.tsx uses the same). */
-const BREAK_AFTER = /(?<=[-/_])/;
+/** Where a line may break (components/bnb-receipt.tsx inserts `<wbr>` at the same places). */
+const BREAK_AFTER = /(?<=[ /_-])/;
 /** Fonts whose text is shaped (glyphs reordered and merged); see renderReceiptPdf. */
 const SHAPED_SCRIPTS = new Set(['noto-sans-tamil', 'noto-sans-malayalam']);
 /**
@@ -243,14 +225,13 @@ function layoutKit(
         else fallback(part);
       }
     };
-    add(text.split(/(?<= )/), (word) =>
-      add(word.split(BREAK_AFTER), (part) => {
-        for (const { segment } of graphemes.segment(part)) {
-          if (line && !fits(line + segment)) push();
-          line += segment;
-        }
-      }),
-    );
+    // Break opportunities match HTML preview `<wbr>` after spaces, `-`, `/`, and `_`.
+    add(text.split(BREAK_AFTER), (part) => {
+      for (const { segment } of graphemes.segment(part)) {
+        if (line && !fits(line + segment)) push();
+        line += segment;
+      }
+    });
     push();
     return lines;
   };
@@ -294,7 +275,7 @@ function layoutKit(
      */
     row(left: string, right: string, bold = false): Block {
       const size = base;
-      const gap = size;
+      const gap = size * RECEIPT_DESIGN_SPEC.rowGapEm;
       const lw = measure(left, size);
       const rw = measure(right, size);
       let leftW = lw;
@@ -326,16 +307,19 @@ function layoutKit(
     /** The thin solid line over TOTAL. */
     solid: () => line(SOLID_H, false),
     /** Blank space; like a divider, never at the top or foot of an A4 page. */
-    gap: (rel = GAP_H): Block => ({ height: base * rel, prims: [] }),
+    gap: (rel: number = GAP_H): Block => ({ height: base * rel, prims: [] }),
     image(data: Buffer, logoSizePercent?: number | null): Block {
       const img = doc.openImage(data);
       const sizeFactor = resolveLogoSizePercent(logoSizePercent) / 100;
-      const boxW = Math.min(inner, inner * 0.6 * sizeFactor);
+      const boxW = Math.min(
+        inner,
+        inner * RECEIPT_DESIGN_SPEC.logoMaxWidthRatio * sizeFactor,
+      );
       const boxH = spec.logoMaxHeightPt * scale * sizeFactor;
       const k = Math.min(boxW / img.width, boxH / img.height);
       const [w, h] = [img.width * k, img.height * k];
       return {
-        height: h + base * 0.6,
+        height: h + base * RECEIPT_DESIGN_SPEC.logoBottomGapEm,
         prims: [{ t: 'image', data, x: (inner - w) / 2, y: 0, w, h }],
       };
     },
@@ -405,13 +389,19 @@ function receiptBlocks(
   if (locationLine) b.push(k.text(locationLine, 'center', 1));
   b.push(...lines(issuer.phone));
   if (issuer.email) b.push(k.text(issuer.email, 'center', 1));
-  if (issuer.headerText) b.push(...lines(issuer.headerText, 0.95));
+  if (issuer.headerText) b.push(...lines(issuer.headerText, RECEIPT_DESIGN_SPEC.messageScale));
   if (r.gstApplied) {
     b.push(k.text(`${issuer.gstLegalName} | GSTIN ${issuer.gstin}`));
-    b.push(k.text('TAX INVOICE', 'center', 1.2));
+    b.push(k.text('TAX INVOICE', 'center', RECEIPT_DESIGN_SPEC.headingScale));
   }
   if (r.status === 'VOID') {
-    b.push(k.text(`*** VOID *** ${r.voidReason ?? ''}`, 'center', 1.2));
+    b.push(
+      k.text(
+        `*** VOID *** ${r.voidReason ?? ''}`.trim(),
+        'center',
+        RECEIPT_DESIGN_SPEC.headingScale,
+      ),
+    );
   }
   b.push(k.rule());
   // As on the reference receipt, the receipt number is not printed (it is in the database,
@@ -450,25 +440,45 @@ function receiptBlocks(
     const sublines: Block[] = [];
     if (item.ptSections && item.ptDurationMonths && item.ptRatePerSection) {
       if (item.ptStaffName) {
-        sublines.push(k.text(`PT Staff: ${item.ptStaffName}`, 'left', 0.9));
+        sublines.push(
+          k.text(
+            `PT Staff: ${item.ptStaffName}`,
+            'left',
+            RECEIPT_DESIGN_SPEC.sublineScale,
+          ),
+        );
       }
       sublines.push(
-        k.text(`Sessions: ${item.ptSections}`, 'left', 0.9),
+        k.text(
+          `Sessions: ${item.ptSections}`,
+          'left',
+          RECEIPT_DESIGN_SPEC.sublineScale,
+        ),
         k.text(
           `Duration: ${item.ptDurationMonths} ${item.ptDurationMonths === 1 ? 'Month' : 'Months'}`,
           'left',
-          0.9,
+          RECEIPT_DESIGN_SPEC.sublineScale,
         ),
         k.text(
           `Rate per Session: ${ptMoney(item.ptRatePerSection)}`,
           'left',
-          0.9,
+          RECEIPT_DESIGN_SPEC.sublineScale,
         ),
-        k.text(`Total: ${ptMoney(item.amount)}`, 'left', 0.9),
+        k.text(
+          `Total: ${ptMoney(item.amount)}`,
+          'left',
+          RECEIPT_DESIGN_SPEC.sublineScale,
+        ),
       );
     }
     if (r.gstApplied) {
-      sublines.push(k.text(`GST ${item.gstRate.toString()}%`, 'left', 0.9));
+      sublines.push(
+        k.text(
+          `GST ${normalizeGstRateDisplay(item.gstRate.toString())}%`,
+          'left',
+          RECEIPT_DESIGN_SPEC.sublineScale,
+        ),
+      );
     }
     b.push(sublines.length ? k.stack([row, ...sublines]) : row);
   }
@@ -525,7 +535,8 @@ function receiptBlocks(
     !r.membershipEnd;
   if (!isPtOnlyReceipt) {
     b.push(k.gap());
-    const validityLabel = issuer.validityLabel?.trim() || 'MEMBERSHIP VALID THRU';
+    const validityLabel =
+      issuer.validityLabel?.trim() || RECEIPT_DESIGN_SPEC.defaultValidityLabel;
     const membershipLines: Block[] = [];
     if (r.membershipStart) {
       membershipLines.push(k.text(`MEMBERSHIP START: ${day(r.membershipStart)}`));
@@ -541,11 +552,19 @@ function receiptBlocks(
   }
   b.push(k.gap());
   if (r.reissuedFrom) {
-    b.push(k.text(`Replaces ${r.reissuedFrom.receiptNumber}`, 'center', 0.9));
+    b.push(
+      k.text(
+        `Replaces ${r.reissuedFrom.receiptNumber}`,
+        'center',
+        RECEIPT_DESIGN_SPEC.sublineScale,
+      ),
+    );
   }
-  if (r.notes) b.push(k.text(`Note: ${r.notes}`, 'left', 0.9));
+  if (r.notes) {
+    b.push(k.text(`Note: ${r.notes}`, 'left', RECEIPT_DESIGN_SPEC.sublineScale));
+  }
   if (issuer.thankYouMessage) {
-    b.push(...lines(issuer.thankYouMessage, 0.95));
+    b.push(...lines(issuer.thankYouMessage, RECEIPT_DESIGN_SPEC.messageScale));
   }
   b.push(k.stack(lines(issuer.receiptFooter)));
   if (images.receiptAsset) {
@@ -693,9 +712,20 @@ export function renderReceiptPdf(
         doc.fillColor(INK).strokeColor(INK);
         for (const p of page.prims) {
           if (p.t === 'rule') {
-            doc.lineWidth(0.6).moveTo(p.x1, p.y).lineTo(p.x2, p.y);
-            if (p.dashed) doc.dash(2, { space: 2 }).stroke().undash();
-            else doc.stroke();
+            doc
+              .lineWidth(RECEIPT_DESIGN_SPEC.ruleStrokePt)
+              .moveTo(p.x1, p.y)
+              .lineTo(p.x2, p.y);
+            if (p.dashed) {
+              doc
+                .dash(RECEIPT_DESIGN_SPEC.ruleDashPt, {
+                  space: RECEIPT_DESIGN_SPEC.ruleDashGapPt,
+                })
+                .stroke()
+                .undash();
+            } else {
+              doc.stroke();
+            }
           } else if (p.t === 'image') {
             doc.image(p.data, p.x, p.y, { width: p.w, height: p.h });
           } else {

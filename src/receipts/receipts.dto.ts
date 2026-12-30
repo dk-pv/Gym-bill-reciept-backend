@@ -126,6 +126,21 @@ export class CreateReceiptDto {
     { message: 'membershipEnd is not a valid calendar date.' },
   )
   membershipEnd?: string;
+  /**
+   * Optional optimistic-concurrency guard: the effective membership start date
+   * the user saw and confirmed in the preview. If concurrent activity or an
+   * existing schedule resolves to a different start date, the server returns
+   * 409 Conflict (MEMBERSHIP_SCHEDULE_CHANGED) instead of substituting silently.
+   */
+  @IsOptional()
+  @Matches(DATE_ONLY, {
+    message: 'expectedMembershipStart must be a valid YYYY-MM-DD date.',
+  })
+  @IsISO8601(
+    { strict: true },
+    { message: 'expectedMembershipStart is not a valid calendar date.' },
+  )
+  expectedMembershipStart?: string;
 
   @IsArray({
     message: 'Please add at least one plan or product to the receipt.',

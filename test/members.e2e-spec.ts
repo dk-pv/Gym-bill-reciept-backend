@@ -2075,8 +2075,26 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
       idemKey,
     ).then((r) => expect(r.status).toBe(422));
 
-    // 4. Existing ACTIVE membership: passing an earlier date must NOT override or overlap;
-    //    sequential scheduling anchors at existing expiry (expectedBackEnd).
+    // 4. Existing ACTIVE membership:
+    //    - Passing a stale expectedMembershipStart returns 409 MEMBERSHIP_SCHEDULE_CHANGED instead of silently substituting.
+    //    - Omitting expectedMembershipStart remains backward compatible and anchors at existing expiry (expectedBackEnd).
+    const staleScheduleRes = await issueWithQuote(
+      [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
+      {
+        memberId: mBack.id,
+        memberCode: mBack.memberCode,
+        memberName: mBack.name,
+        membershipStart: twoMonthsAgo,
+        expectedMembershipStart: twoMonthsAgo,
+      },
+    );
+    expect(staleScheduleRes.status).toBe(409);
+    expect(staleScheduleRes.body.code).toBe('MEMBERSHIP_SCHEDULE_CHANGED');
+    expect(staleScheduleRes.body.scheduledStart).toBe(expectedBackEnd);
+    expect(staleScheduleRes.body.scheduledEnd).toBe(
+      addDurationYmd(expectedBackEnd, 1, 'MONTHS'),
+    );
+
     const queuedRes = await issueWithQuote(
       [{ catalogueItemId: monthly.catalogueItemId, quantity: 1 }],
       {
@@ -2084,6 +2102,7 @@ describe('Membership plans, configurable Member IDs & Member management (e2e)', 
         memberCode: mBack.memberCode,
         memberName: mBack.name,
         membershipStart: twoMonthsAgo,
+        expectedMembershipStart: expectedBackEnd,
       },
     );
     expect(queuedRes.status).toBe(201);

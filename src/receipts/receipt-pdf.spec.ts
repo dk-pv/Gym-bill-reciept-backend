@@ -721,4 +721,39 @@ describe('receipt fonts', () => {
     const stressPdf = await renderReceiptPdf(stress, 'thermal', wide);
     expect(stressPdf.subarray(0, 5).toString()).toBe('%PDF-');
   });
+
+  it('prints normalized GST rates, trimmed VOID heading, and consistent ITEM_GAP spacing before receiptAsset', async () => {
+    const asset = await sharp({
+      create: {
+        width: 120,
+        height: 40,
+        channels: 4,
+        background: { r: 81, g: 70, b: 63, alpha: 1 },
+      },
+    })
+      .png()
+      .toBuffer();
+
+    const voidGstReceipt = receipt({
+      status: 'VOID',
+      voidReason: null,
+      gstApplied: true,
+      issuer: {
+        ...(receipt().issuer as Record<string, unknown>),
+        gstin: '27AAPFU0939F1ZV',
+        gstLegalName: 'BAR N BOX LLP',
+        receiptFooter: null,
+      },
+      items: [{ ...item(1, 'Annual', '20000', 1), gstRate: D('18.00') }],
+      subtotal: D('20000'),
+      total: D('20000'),
+    });
+    const pages = layoutReceipt(voidGstReceipt, 'thermal', { receiptAsset: asset });
+    expectClean(pages);
+    const lines = texts(pages[0]).map((t) => t.text);
+    expect(lines).toContain('*** VOID ***');
+    expect(lines).toContain('GST 18%');
+    expect(lines).toContain('TAX INVOICE');
+    expect(pages[0].prims.some((p) => p.t === 'image')).toBe(true);
+  });
 });

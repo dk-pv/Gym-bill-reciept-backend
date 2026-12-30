@@ -271,6 +271,15 @@ export class ReceiptsService {
       }
     }
     if (
+      dto.expectedMembershipStart !== undefined &&
+      dto.expectedMembershipStart !== null &&
+      !isValidYmdDate(dto.expectedMembershipStart)
+    ) {
+      throw new BadRequestException(
+        'expectedMembershipStart is not a valid calendar date.',
+      );
+    }
+    if (
       dto.membershipStart &&
       dto.membershipEnd &&
       dto.membershipEnd < dto.membershipStart
@@ -565,6 +574,22 @@ export class ReceiptsService {
               fixedUnits,
               todayYmd,
             );
+            if (
+              dto.expectedMembershipStart !== undefined &&
+              dto.expectedMembershipStart !== null &&
+              dto.expectedMembershipStart !== anchorYmd
+            ) {
+              const scheduledEnd =
+                scheduledPeriods[scheduledPeriods.length - 1].expiryYmd;
+              throw new ConflictException({
+                statusCode: 409,
+                code: 'MEMBERSHIP_SCHEDULE_CHANGED',
+                message: `Membership schedule changed. This plan will start on ${formatYmdDisplay(anchorYmd)} (ending ${formatYmdDisplay(scheduledEnd)}) instead of ${formatYmdDisplay(dto.expectedMembershipStart)}. Please review and confirm again.`,
+                scheduledStart: anchorYmd,
+                scheduledEnd,
+                quote,
+              });
+            }
             for (const sp of scheduledPeriods) {
               for (const existing of existingPeriods) {
                 const exStart = ymdOf(existing.startDate);
