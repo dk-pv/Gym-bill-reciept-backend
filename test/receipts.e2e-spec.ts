@@ -2037,5 +2037,587 @@ describe('Billing (e2e)', () => {
         .send({ ptEnabled: false })
         .expect(200);
     });
+
+    it('enforces self-only PT scoping and ownership on quote, create, and reissue for PT Staff without affecting Admin or normal Staff', async () => {
+      // Fresh Nest app instance keeps its in-memory login throttle bucket separate from prior suites.
+      const isolated = await createApp();
+      let createdPtIds: string[] = [];
+      let isoAdmin: Awaited<ReturnType<typeof adminClient>> | undefined;
+      try {
+        isoAdmin = await adminClient(isolated);
+        const ptA = await staffClient(isolated, 'ptlocka', 'PtLockAPass123!', 'Trainer Alpha');
+        const ptB = await staffClient(isolated, 'ptlockb', 'PtLockBPass123!', 'Trainer Beta');
+        const normalStaff = await staffClient(
+          isolated,
+          'ptlockdesk',
+          'PtLockDeskPass123!',
+          'Front Desk Lock',
+        );
+        createdPtIds = [ptA.user.id, ptB.user.id, normalStaff.user.id];
+
+        await isoAdmin
+          .patch(`/api/v1/admin/staff/${ptA.user.id}`)
+          .set(CSRF)
+          .send({ ptEnabled: true, ptRatePerSession: '700' })
+          .expect(200);
+        await isoAdmin
+          .patch(`/api/v1/admin/staff/${ptB.user.id}`)
+          .set(CSRF)
+          .send({ ptEnabled: true, ptRatePerSession: '900' })
+          .expect(200);
+
+        const member = (
+          await isoAdmin
+            .post('/api/v1/members')
+            .set(CSRF)
+            .send({
+              memberCode: 'PTLOCK-M1',
+              name: 'PT Lock Member',
+              mobile: '+91 9855500999',
+            })
+            .expect(201)
+        ).body as { id: string; memberCode: string; name: string };
+        const towel = (
+          (await isoAdmin.get('/api/v1/catalogue?productsOnly=true').expect(200)).body as Array<{
+            id: string;
+            name: string;
+          }>
+        )[0];
+
+        // 1. PT Staff A sees only A; PT Staff B sees only B.
+        const listA = await ptA.get('/api/v1/billing/pt-staff').expect(200);
+        expect(listA.body.map((s: { id: string }) => s.id)).toEqual([ptA.user.id]);
+        expect(Number(listA.body[0].ptRatePerSession)).toBe(700);
+        const listB = await ptB.get('/api/v1/billing/pt-staff').expect(200);
+        expect(listB.body.map((s: { id: string }) => s.id)).toEqual([ptB.user.id]);
+
+        // 5 & 6. Normal Staff and Admin still see both PT Staff A and B.
+        const normalList = await normalStaff.get('/api/v1/billing/pt-staff').expect(200);
+        const normalIds = normalList.body.map((s: { id: string }) => s.id);
+        expect(normalIds).toContain(ptA.user.id);
+        expect(normalIds).toContain(ptB.user.id);
+        const adminList = await isoAdmin.get('/api/v1/billing/pt-staff').expect(200);
+        const adminIds = adminList.body.map((s: { id: string }) => s.id);
+        expect(adminIds).toContain(ptA.user.id);
+        expect(adminIds).toContain(ptB.user.id);
+
+        // 2. PT Staff A cannot quote or create with PT Staff B's ID, and missing ptStaffId stays 400.
+        await ptA
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(undefined, 3, 1)] })
+          .expect(400);
+        await ptA
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptB.user.id, 3, 1)] })
+          .expect(403);
+
+        const adminQuoteForB = await isoAdmin
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptB.user.id, 3, 1)] })
+          .expect(200);
+        const countBeforeSpoof = await prisma.receipt.count();
+        await ptA
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptB.user.id, 3, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: adminQuoteForB.body.quoteHash,
+          })
+          .expect(403);
+        expect(await prisma.receipt.count()).toBe(countBeforeSpoof);
+
+        // 3. PT Staff A can create a member-linked PT receipt for themselves.
+        const qA = await ptA
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptA.user.id, 4, 2)] })
+          .expect(200);
+        expect(qA.body.lines[0]).toMatchObject({
+          ptStaffId: ptA.user.id,
+          ptStaffName: 'Trainer Alpha',
+          ptRatePerSection: '700',
+        });
+        const memberPtRes = await ptA
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            memberId: member.id,
+            memberCode: member.memberCode,
+            memberName: member.name,
+            items: [ptItem(ptA.user.id, 4, 2)],
+            paymentMethod: 'CASH',
+            quoteHash: qA.body.quoteHash,
+          })
+          .expect(201);
+        expect(memberPtRes.body.memberId).toBe(member.id);
+        expect(memberPtRes.body.items[0]).toMatchObject({
+          ptStaffId: ptA.user.id,
+          ptStaffName: 'Trainer Alpha',
+          ptRatePerSection: '700',
+          amount: '2800',
+        });
+        const memberPtPdf = await ptA
+          .get(`/api/v1/receipts/${memberPtRes.body.id}/pdf?format=thermal`)
+          .buffer(true)
+          .parse(binary)
+          .expect(200);
+        expect((memberPtPdf.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+        // 4. PT Staff A can create a PT-only walk-in receipt without selecting a member.
+        const walkInKey = key();
+        const walkInPayload = {
+          items: [ptItem(ptA.user.id, 2, 1)],
+          paymentMethod: 'CASH',
+          quoteHash: (
+            await ptA
+              .post('/api/v1/receipts/quote')
+              .set(CSRF)
+              .send({ items: [ptItem(ptA.user.id, 2, 1)] })
+              .expect(200)
+          ).body.quoteHash,
+        };
+        const walkInRes = await ptA
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', walkInKey)
+          .send(walkInPayload)
+          .expect(201);
+        expect(walkInRes.body).toMatchObject({
+          memberId: null,
+          memberName: 'Walk-in Customer',
+          total: '1400',
+        });
+        expect(walkInRes.body.items[0]).toMatchObject({
+          ptStaffId: ptA.user.id,
+          ptStaffName: 'Trainer Alpha',
+        });
+
+        // 8. Idempotency & creator-ownership rules remain intact.
+        const replay = await ptA
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', walkInKey)
+          .send(walkInPayload)
+          .expect(201);
+        expect(replay.body.id).toBe(walkInRes.body.id);
+        await ptA
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', walkInKey)
+          .send({ ...walkInPayload, items: [ptItem(ptA.user.id, 5, 1)] })
+          .expect(422);
+        await ptB.get(`/api/v1/receipts/${walkInRes.body.id}`).expect(403);
+        await ptB
+          .post(`/api/v1/receipts/${walkInRes.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptB.user.id, 2, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: (
+              await ptB
+                .post('/api/v1/receipts/quote')
+                .set(CSRF)
+                .send({ items: [ptItem(ptB.user.id, 2, 1)] })
+                .expect(200)
+            ).body.quoteHash,
+            reason: 'Cross staff reissue blocked',
+          })
+          .expect(403);
+
+        // 5 & 6. Normal Staff and Admin can issue receipts for both PT Staff A and B.
+        const qNormalA = await normalStaff
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptA.user.id, 1, 1)] })
+          .expect(200);
+        await normalStaff
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptA.user.id, 1, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: qNormalA.body.quoteHash,
+          })
+          .expect(201);
+        const qNormalB = await normalStaff
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptB.user.id, 2, 1)] })
+          .expect(200);
+        const normalReceiptForB = await normalStaff
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptB.user.id, 2, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: qNormalB.body.quoteHash,
+          })
+          .expect(201);
+        expect(normalReceiptForB.body.items[0].ptStaffId).toBe(ptB.user.id);
+
+        const qAdminA = await isoAdmin
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptA.user.id, 1, 1)] })
+          .expect(200);
+        await isoAdmin
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptA.user.id, 1, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: qAdminA.body.quoteHash,
+          })
+          .expect(201);
+        await isoAdmin
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptB.user.id, 3, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: adminQuoteForB.body.quoteHash,
+          })
+          .expect(201);
+
+        // 7a. PT Staff A reissuing its own receipt with PT Staff B's ID is rejected (403); original untouched.
+        await ptA
+          .post(`/api/v1/receipts/${walkInRes.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptB.user.id, 3, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: adminQuoteForB.body.quoteHash,
+            reason: 'Attempt swap to Trainer B',
+          })
+          .expect(403);
+        const stillIssuedA = await ptA.get(`/api/v1/receipts/${walkInRes.body.id}`).expect(200);
+        expect(stillIssuedA.body.status).toBe('ISSUED');
+        expect(stillIssuedA.body.items[0].ptStaffId).toBe(ptA.user.id);
+
+        // 7b. PT Staff A reissuing its own receipt with its own ID succeeds.
+        const qAReissue = await ptA
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptA.user.id, 3, 2)] })
+          .expect(200);
+        const reissuedOwn = await ptA
+          .post(`/api/v1/receipts/${walkInRes.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptA.user.id, 3, 2)],
+            paymentMethod: 'CASH',
+            quoteHash: qAReissue.body.quoteHash,
+            reason: 'Updated session count',
+          })
+          .expect(201);
+        expect(reissuedOwn.body.items[0]).toMatchObject({
+          ptStaffId: ptA.user.id,
+          ptStaffName: 'Trainer Alpha',
+          amount: '2100',
+        });
+
+        // 7c. Normal Staff promoted to PT mid-session immediately scopes to self and cannot reissue old Trainer B receipt.
+        await isoAdmin
+          .patch(`/api/v1/admin/staff/${normalStaff.user.id}`)
+          .set(CSRF)
+          .send({ ptEnabled: true, ptRatePerSession: '600' })
+          .expect(200);
+        const promotedList = await normalStaff.get('/api/v1/billing/pt-staff').expect(200);
+        expect(promotedList.body.map((s: { id: string }) => s.id)).toEqual([normalStaff.user.id]);
+
+        const qPromotedSelf = await normalStaff
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(normalStaff.user.id, 2, 1)] })
+          .expect(200);
+        // Switching original Trainer B to self on reissue -> 403.
+        await normalStaff
+          .post(`/api/v1/receipts/${normalReceiptForB.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(normalStaff.user.id, 2, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: qPromotedSelf.body.quoteHash,
+            reason: 'Try reassigning old receipt to self',
+          })
+          .expect(403);
+        // Keeping Trainer B on reissue -> 403.
+        await normalStaff
+          .post(`/api/v1/receipts/${normalReceiptForB.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptB.user.id, 2, 1)],
+            paymentMethod: 'CASH',
+            quoteHash: qNormalB.body.quoteHash,
+            reason: 'Try keeping Trainer B',
+          })
+          .expect(403);
+        // Removing PT line completely from old Trainer B receipt -> 403.
+        if (towel) {
+          const qProduct = await normalStaff
+            .post('/api/v1/receipts/quote')
+            .set(CSRF)
+            .send({ items: [{ catalogueItemId: towel.id, quantity: 1 }] })
+            .expect(200);
+          await normalStaff
+            .post(`/api/v1/receipts/${normalReceiptForB.body.id}/reissue`)
+            .set(CSRF)
+            .set('Idempotency-Key', key())
+            .send({
+              memberId: member.id,
+              memberCode: member.memberCode,
+              memberName: member.name,
+              items: [{ catalogueItemId: towel.id, quantity: 1 }],
+              paymentMethod: 'CASH',
+              quoteHash: qProduct.body.quoteHash,
+              reason: 'Try dropping Trainer B PT line',
+            })
+            .expect(403);
+        }
+        const origBStillIntact = await normalStaff
+          .get(`/api/v1/receipts/${normalReceiptForB.body.id}`)
+          .expect(200);
+        expect(origBStillIntact.body.status).toBe('ISSUED');
+        expect(origBStillIntact.body.items[0].ptStaffId).toBe(ptB.user.id);
+
+        // Disabling PT on PT Staff A mid-session restores normal Staff access immediately.
+        await isoAdmin
+          .patch(`/api/v1/admin/staff/${ptA.user.id}`)
+          .set(CSRF)
+          .send({ ptEnabled: false })
+          .expect(200);
+        const afterDisableA = await ptA.get('/api/v1/billing/pt-staff').expect(200);
+        expect(afterDisableA.body.map((s: { id: string }) => s.id)).toContain(ptB.user.id);
+        await ptA
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptB.user.id, 1, 1)] })
+          .expect(200);
+      } finally {
+        if (isoAdmin) {
+          for (const id of createdPtIds) {
+            await isoAdmin
+              .patch(`/api/v1/admin/staff/${id}`)
+              .set(CSRF)
+              .send({ ptEnabled: false })
+              .catch(() => undefined);
+          }
+        }
+        await isolated.close();
+      }
+    });
+
+    it('validates PT Start Date, computes inclusive PT validity on the backend, persists dates, and preserves them across reissue', async () => {
+      const isolated = await createApp();
+      let ptTrainerId: string | undefined;
+      let isoAdmin: Awaited<ReturnType<typeof adminClient>> | undefined;
+      const addDays = (ymd: string, delta: number) => {
+        const [y, m, d] = ymd.split('-').map(Number);
+        return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+      };
+      const expectedPtEnd = (startYmd: string, months: number) => {
+        const [y, m, d] = startYmd.split('-').map(Number);
+        const rawMonth = m - 1 + months;
+        const ty = y + Math.floor(rawMonth / 12);
+        const tm = ((rawMonth % 12) + 12) % 12;
+        const maxDay = new Date(Date.UTC(ty, tm + 1, 0)).getUTCDate();
+        const nextCycle = new Date(Date.UTC(ty, tm, Math.min(d, maxDay)))
+          .toISOString()
+          .slice(0, 10);
+        return addDays(nextCycle, -1);
+      };
+      const todayYmd = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date());
+      const tomorrowYmd = addDays(todayYmd, 1);
+
+      try {
+        isoAdmin = await adminClient(isolated);
+        const trainer = await staffClient(
+          isolated,
+          'ptdates',
+          'PtDatesPass123!',
+          'Trainer Dates',
+        );
+        ptTrainerId = trainer.user.id;
+        await isoAdmin
+          .patch(`/api/v1/admin/staff/${ptTrainerId}`)
+          .set(CSRF)
+          .send({ ptEnabled: true, ptRatePerSession: '750' })
+          .expect(200);
+
+        // 1. Default start date when omitted is today (IST) with computed valid-until.
+        const qDefault = await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 5, 1)] })
+          .expect(200);
+        expect(qDefault.body.lines[0]).toMatchObject({
+          ptStartDate: todayYmd,
+          ptEndDate: expectedPtEnd(todayYmd, 1),
+        });
+
+        // 2. Reject future dates, invalid calendar dates, client-supplied ptEndDate, and ptStartDate on non-PT items.
+        await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 5, 1, { ptStartDate: tomorrowYmd })] })
+          .expect(400);
+        await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 5, 1, { ptStartDate: '2026-02-30' })] })
+          .expect(400);
+        await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({
+            items: [
+              ptItem(ptTrainerId, 5, 1, {
+                ptStartDate: '2026-12-01',
+                ptEndDate: '2027-05-01',
+              }),
+            ],
+          })
+          .expect(400);
+        await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({
+            items: [{ customName: 'Shaker', unitPrice: '200', quantity: 1, ptStartDate: '2026-12-01' }],
+          })
+          .expect(400);
+
+        // 3. Past start date (multi-month, month-end, leap-year) calculates exact inclusive validity without affecting pricing.
+        const qMonthEnd = await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 4, 1, { ptStartDate: '2026-01-31' })] })
+          .expect(200);
+        expect(qMonthEnd.body.lines[0]).toMatchObject({
+          ptStartDate: '2026-01-31',
+          ptEndDate: '2026-02-27',
+        });
+        expect(Number(qMonthEnd.body.total)).toBe(3000);
+
+        const qLeapYear = await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 4, 1, { ptStartDate: '2024-02-01' })] })
+          .expect(200);
+        expect(qLeapYear.body.lines[0]).toMatchObject({
+          ptStartDate: '2024-02-01',
+          ptEndDate: '2024-02-29',
+        });
+
+        const pastStart = '2026-01-15';
+        const qPast = await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 6, 3, { ptStartDate: pastStart })] })
+          .expect(200);
+        expect(qPast.body.lines[0]).toMatchObject({
+          ptStartDate: '2026-01-15',
+          ptEndDate: '2026-04-14',
+        });
+        expect(Number(qPast.body.total)).toBe(4500);
+
+        // 4. Persist PT-only walk-in receipt with past start date; membership dates remain null; PDF renders cleanly.
+        const walkInRes = await trainer
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptTrainerId, 6, 3, { ptStartDate: pastStart })],
+            paymentMethod: 'CASH',
+            quoteHash: qPast.body.quoteHash,
+          })
+          .expect(201);
+        expect(walkInRes.body.memberId).toBeNull();
+        expect(walkInRes.body.membershipStart).toBeNull();
+        expect(walkInRes.body.membershipEnd).toBeNull();
+        expect(walkInRes.body.items[0].ptStartDate.slice(0, 10)).toBe('2026-01-15');
+        expect(walkInRes.body.items[0].ptEndDate.slice(0, 10)).toBe('2026-04-14');
+        const pdfRes = await trainer
+          .get(`/api/v1/receipts/${walkInRes.body.id}/pdf?format=thermal`)
+          .buffer(true)
+          .parse(binary)
+          .expect(200);
+        expect((pdfRes.body as Buffer).subarray(0, 5).toString()).toBe('%PDF-');
+
+        // 5. Reissue preserves original past PT dates when unchanged; updating duration recalculates end date server-side.
+        const reissuedSame = await trainer
+          .post(`/api/v1/receipts/${walkInRes.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptTrainerId, 6, 3, { ptStartDate: pastStart })],
+            paymentMethod: 'CASH',
+            quoteHash: qPast.body.quoteHash,
+            reason: 'Preserved original PT dates',
+          })
+          .expect(201);
+        expect(reissuedSame.body.items[0].ptStartDate.slice(0, 10)).toBe('2026-01-15');
+        expect(reissuedSame.body.items[0].ptEndDate.slice(0, 10)).toBe('2026-04-14');
+
+        const qUpdatedDur = await trainer
+          .post('/api/v1/receipts/quote')
+          .set(CSRF)
+          .send({ items: [ptItem(ptTrainerId, 6, 6, { ptStartDate: pastStart })] })
+          .expect(200);
+        const reissuedNewDur = await trainer
+          .post(`/api/v1/receipts/${reissuedSame.body.id}/reissue`)
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptTrainerId, 6, 6, { ptStartDate: pastStart })],
+            paymentMethod: 'CASH',
+            quoteHash: qUpdatedDur.body.quoteHash,
+            reason: 'Extended PT duration to 6 months',
+          })
+          .expect(201);
+        expect(reissuedNewDur.body.items[0].ptStartDate.slice(0, 10)).toBe('2026-01-15');
+        expect(reissuedNewDur.body.items[0].ptEndDate.slice(0, 10)).toBe('2026-07-14');
+
+        // Reject future PT start date on create as well (400).
+        await trainer
+          .post('/api/v1/receipts')
+          .set(CSRF)
+          .set('Idempotency-Key', key())
+          .send({
+            items: [ptItem(ptTrainerId, 6, 3, { ptStartDate: tomorrowYmd })],
+            paymentMethod: 'CASH',
+            quoteHash: qPast.body.quoteHash,
+          })
+          .expect(400);
+      } finally {
+        if (isoAdmin && ptTrainerId) {
+          await isoAdmin
+            .patch(`/api/v1/admin/staff/${ptTrainerId}`)
+            .set(CSRF)
+            .send({ ptEnabled: false })
+            .catch(() => undefined);
+        }
+        await isolated.close();
+      }
+    });
   });
 });

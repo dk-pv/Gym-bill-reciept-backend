@@ -32,6 +32,7 @@ import {
   ymdOf,
 } from '../members/membership-schedule.js';
 import {
+  computePtValidUntil,
   financialYear,
   formatReceiptNumber,
   istDate,
@@ -201,15 +202,26 @@ export class ReceiptsService {
    * confirmed; if prices or settings changed in between, saving is refused (409) with the
    * new quote, so a receipt never silently differs from what was confirmed.
    */
-  async quote(dto: QuoteReceiptDto) {
+  async quote(dto: QuoteReceiptDto, actor?: AuthenticatedAdmin) {
     return this.prisma.withRetry(
-      async () => (await this.buildQuote(this.prisma, dto)).quote,
+      async () => (await this.buildQuote(this.prisma, dto, actor)).quote,
     );
   }
 
-  private async buildQuote(db: Db, dto: QuoteReceiptDto) {
+  private async buildQuote(
+    db: Db,
+    dto: QuoteReceiptDto,
+    actor?: AuthenticatedAdmin,
+    todayYmd = istDate(new Date()),
+  ) {
     const settings = await this.requireSettings(db);
-    const lines = await this.loadLines(db, dto.items, settings);
+    const lines = await this.loadLines(
+      db,
+      dto.items,
+      settings,
+      actor,
+      todayYmd,
+    );
     const calc = this.calculate(lines, dto.discount, settings);
     const received = dto.amountReceived
       ? new Decimal(dto.amountReceived)
@@ -226,6 +238,8 @@ export class ReceiptsService {
         ptSections: lines[i].ptSections,
         ptDurationMonths: lines[i].ptDurationMonths,
         ptRatePerSection: lines[i].ptRatePerSection,
+        ptStartDate: lines[i].ptStartDate,
+        ptEndDate: lines[i].ptEndDate,
         ptStaffId: lines[i].ptStaffId,
         ptStaffName: lines[i].ptStaffName,
         ...l,
@@ -292,9 +306,13 @@ export class ReceiptsService {
       const receipt = await this.prisma.$transaction(
         async (tx) => {
           await this.refuseWhileTemporaryItems(tx);
+          const issuedAt = new Date();
+          const todayYmd = istDate(issuedAt);
           const { quote, settings, lines, calc } = await this.buildQuote(
             tx,
             dto,
+            admin,
+            todayYmd,
           );
           if (quote.quoteHash !== dto.quoteHash) {
             throw new ConflictException({
@@ -395,9 +413,6 @@ export class ReceiptsService {
           for (const memberId of memberIdsToLock) {
             await tx.$queryRaw`SELECT "id" FROM ${MEMBERS} WHERE "id" = ${memberId}::uuid FOR UPDATE`;
           }
-
-          const issuedAt = new Date();
-          const todayYmd = istDate(issuedAt);
 
           if (
             dto.membershipStart !== undefined &&
@@ -687,6 +702,8 @@ export class ReceiptsService {
                       ptSections,
                       ptDurationMonths,
                       ptRatePerSection,
+                      ptStartDate,
+                      ptEndDate,
                       ptStaffId,
                       ptStaffName,
                     },
@@ -701,6 +718,8 @@ export class ReceiptsService {
                     ptSections,
                     ptDurationMonths,
                     ptRatePerSection,
+                    ptStartDate: ptStartDate ? parseYmdUtc(ptStartDate) : null,
+                    ptEndDate: ptEndDate ? parseYmdUtc(ptEndDate) : null,
                     ptStaffId,
                     ptStaffName,
                     ...calc.lines[i],
@@ -1240,6 +1259,8 @@ export class ReceiptsService {
     db: Db,
     lines: ReceiptLineDto[],
     settings: Pick<SettingsWithAssets, 'ptEnabled' | 'ptRatePerSession'>,
+    actor?: AuthenticatedAdmin,
+    todayYmd = istDate(new Date()),
   ) {
     const catalogueIds = lines.flatMap((l) =>
       l.catalogueItemId ? [l.catalogueItemId] : [],
@@ -1333,6 +1354,16 @@ export class ReceiptsService {
         if (!line.ptStaffId) {
           throw new BadRequestException('Please select a PT staff member.');
         }
+        // PT-enabled STAFF accounts may only assign Personal Training receipts to themselves.
+        if (
+          actor?.role === 'STAFF' &&
+          actor.ptEnabled &&
+          line.ptStaffId !== actor.id
+        ) {
+          throw new ForbiddenException(
+            'PT staff can only select their own account for Personal Training.',
+          );
+        }
         const ptStaff = ptStaffById.get(line.ptStaffId);
         if (!ptStaff || ptStaff.role !== 'STAFF') {
           throw new BadRequestException(
@@ -1367,6 +1398,21 @@ export class ReceiptsService {
         if (line.ptDurationMonths === undefined) {
           throw new BadRequestException('Select duration (1–12 months).');
         }
+        const ptStartYmd = line.ptStartDate ?? todayYmd;
+        if (!isValidYmdDate(ptStartYmd)) {
+          throw new BadRequestException(
+            'PT Start Date is not a valid calendar date.',
+          );
+        }
+        if (ptStartYmd > todayYmd) {
+          throw new BadRequestException(
+            'PT Start Date cannot be in the future.',
+          );
+        }
+        const ptEndYmd = computePtValidUntil(
+          ptStartYmd,
+          line.ptDurationMonths,
+        );
         const unitPrice = ratePerSession.mul(line.ptSections);
         return {
           itemType: 'PERSONAL_TRAINING' as const,
@@ -1391,6 +1437,8 @@ export class ReceiptsService {
           ptSections: line.ptSections,
           ptDurationMonths: line.ptDurationMonths,
           ptRatePerSection: ratePerSession,
+          ptStartDate: ptStartYmd as string | null,
+          ptEndDate: ptEndYmd as string | null,
           ptStaffId: ptStaff.id as string | null,
           ptStaffName: ptStaffName as string | null,
         };
@@ -1403,10 +1451,11 @@ export class ReceiptsService {
         if (
           line.ptStaffId !== undefined ||
           line.ptSections !== undefined ||
-          line.ptDurationMonths !== undefined
+          line.ptDurationMonths !== undefined ||
+          line.ptStartDate !== undefined
         ) {
           throw new BadRequestException(
-            'PT staff, sections, and duration are only valid for Personal Training.',
+            'PT start date, staff, sections, and duration are only valid for Personal Training.',
           );
         }
         if (line.unitPrice === undefined) {
@@ -1439,6 +1488,8 @@ export class ReceiptsService {
           ptSections: null as number | null,
           ptDurationMonths: null as number | null,
           ptRatePerSection: null as Decimal | null,
+          ptStartDate: null as string | null,
+          ptEndDate: null as string | null,
           ptStaffId: null as string | null,
           ptStaffName: null as string | null,
         };
@@ -1497,6 +1548,21 @@ export class ReceiptsService {
         if (line.ptDurationMonths === undefined) {
           throw new BadRequestException('Select duration (1–12 months).');
         }
+        const ptStartYmd = line.ptStartDate ?? todayYmd;
+        if (!isValidYmdDate(ptStartYmd)) {
+          throw new BadRequestException(
+            'PT Start Date is not a valid calendar date.',
+          );
+        }
+        if (ptStartYmd > todayYmd) {
+          throw new BadRequestException(
+            'PT Start Date cannot be in the future.',
+          );
+        }
+        const ptEndYmd = computePtValidUntil(
+          ptStartYmd,
+          line.ptDurationMonths,
+        );
         const unitPrice = ratePerSection.mul(line.ptSections);
         return {
           itemType: 'PERSONAL_TRAINING' as const,
@@ -1507,6 +1573,8 @@ export class ReceiptsService {
           ptSections: line.ptSections,
           ptDurationMonths: line.ptDurationMonths,
           ptRatePerSection: ratePerSection,
+          ptStartDate: ptStartYmd as string | null,
+          ptEndDate: ptEndYmd as string | null,
           ptStaffId: null as string | null,
           ptStaffName: null as string | null,
         };
@@ -1514,10 +1582,11 @@ export class ReceiptsService {
       if (
         line.ptStaffId !== undefined ||
         line.ptSections !== undefined ||
-        line.ptDurationMonths !== undefined
+        line.ptDurationMonths !== undefined ||
+        line.ptStartDate !== undefined
       ) {
         throw new BadRequestException(
-          'PT staff, sections, and duration are only valid for Personal Training.',
+          'PT start date, staff, sections, and duration are only valid for Personal Training.',
         );
       }
       if (
@@ -1543,6 +1612,8 @@ export class ReceiptsService {
         ptSections: null as number | null,
         ptDurationMonths: null as number | null,
         ptRatePerSection: null as Decimal | null,
+        ptStartDate: null as string | null,
+        ptEndDate: null as string | null,
         ptStaffId: null as string | null,
         ptStaffName: null as string | null,
       };
@@ -1676,6 +1747,17 @@ export class ReceiptsService {
     if (!original) throw new NotFoundException('Receipt to reissue not found');
     if (actor?.role === 'STAFF' && original.created_by_admin_id !== actor.id) {
       throw new ForbiddenException('You can only reissue receipts you created.');
+    }
+    if (actor?.role === 'STAFF' && actor.ptEnabled) {
+      const originalPtItems = await tx.receiptItem.findMany({
+        where: { receiptId: originalId, ptStaffId: { not: null } },
+        select: { ptStaffId: true },
+      });
+      if (originalPtItems.some((item) => item.ptStaffId !== actor.id)) {
+        throw new ForbiddenException(
+          'This receipt is assigned to a different PT staff member. Please ask an Admin to reissue it.',
+        );
+      }
     }
     // Already void (voided earlier, or by a concurrent reissue) is fine: the unique
     // reissued_from_id then decides whether a replacement already exists.

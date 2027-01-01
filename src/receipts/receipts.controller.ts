@@ -70,8 +70,8 @@ export class ReceiptsController {
   /** Calculates totals for the billing screen without saving anything. */
   @Post('quote')
   @HttpCode(200)
-  quote(@Body() dto: QuoteReceiptDto) {
-    return this.receipts.quote(dto);
+  quote(@Body() dto: QuoteReceiptDto, @Req() req: AuthenticatedRequest) {
+    return this.receipts.quote(dto, req.admin!);
   }
 
   /** Issues a receipt. Retrying with the same Idempotency-Key returns the same receipt. */

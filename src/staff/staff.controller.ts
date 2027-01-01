@@ -31,7 +31,11 @@ import {
   Min,
 } from 'class-validator';
 import { AuditService } from '../audit/audit.module.js';
-import { type AuthenticatedRequest, Roles } from '../auth/auth.guard.js';
+import {
+  type AuthenticatedAdmin,
+  type AuthenticatedRequest,
+  Roles,
+} from '../auth/auth.guard.js';
 import { AuthService } from '../auth/auth.service.js';
 import { Decimal, MONEY_PATTERN } from '../common/money.js';
 import {
@@ -300,10 +304,15 @@ export class StaffService {
     };
   }
 
-  async listPtEnabledForBilling() {
+  async listPtEnabledForBilling(
+    actor?: Pick<AuthenticatedAdmin, 'id' | 'role' | 'ptEnabled'>,
+  ) {
+    // PT-enabled STAFF accounts may only see their own PT profile; ADMIN and normal STAFF see all eligible PT staff.
+    const scopeToSelf = actor?.role === 'STAFF' && actor.ptEnabled;
     const rows = await this.prisma.withRetry(() =>
       this.prisma.adminUser.findMany({
         where: {
+          ...(scopeToSelf ? { id: actor.id } : {}),
           role: 'STAFF',
           active: true,
           ptEnabled: true,
@@ -661,11 +670,11 @@ export class StaffController {
 export class BillingPtStaffController {
   constructor(private readonly staff: StaffService) {}
 
-  /** Minimal read-only list of active PT-enabled STAFF accounts for Receipt Maker. */
+  /** Minimal read-only list of active PT-enabled STAFF accounts for Receipt Maker (scoped to self for PT Staff). */
   @Get()
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
-  list() {
-    return this.staff.listPtEnabledForBilling();
+  list(@Req() req: AuthenticatedRequest) {
+    return this.staff.listPtEnabledForBilling(req.admin!);
   }
 }
 

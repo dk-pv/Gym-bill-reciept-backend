@@ -459,6 +459,26 @@ function receiptBlocks(
           'left',
           RECEIPT_DESIGN_SPEC.sublineScale,
         ),
+      );
+      if (item.ptStartDate) {
+        sublines.push(
+          k.text(
+            `PT Start Date: ${day(item.ptStartDate)}`,
+            'left',
+            RECEIPT_DESIGN_SPEC.sublineScale,
+          ),
+        );
+      }
+      if (item.ptEndDate) {
+        sublines.push(
+          k.text(
+            `PT Valid Until: ${day(item.ptEndDate)}`,
+            'left',
+            RECEIPT_DESIGN_SPEC.sublineScale,
+          ),
+        );
+      }
+      sublines.push(
         k.text(
           `Rate per Session: ${ptMoney(item.ptRatePerSection)}`,
           'left',

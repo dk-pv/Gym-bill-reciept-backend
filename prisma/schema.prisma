@@ -420,6 +420,8 @@ model ReceiptItem {
   ptSections       Int?          @map("pt_sections")
   ptDurationMonths Int?          @map("pt_duration_months")
   ptRatePerSection Decimal?      @map("pt_rate_per_section") @db.Decimal(12, 2)
+  ptStartDate      DateTime?     @map("pt_start_date") @db.Date
+  ptEndDate        DateTime?     @map("pt_end_date") @db.Date
   ptStaffId        String?       @map("pt_staff_id") @db.Uuid
   ptStaff          AdminUser?    @relation("PtStaffReceiptItem", fields: [ptStaffId], references: [id], onDelete: Restrict)
   ptStaffName      String?       @map("pt_staff_name") @db.VarChar(120)

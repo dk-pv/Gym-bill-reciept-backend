@@ -51,3 +51,18 @@ export function addDurationYmd(
     .toISOString()
     .slice(0, 10);
 }
+
+/**
+ * Inclusive validity end date for Personal Training ("YYYY-MM-DD").
+ * Adds `durationMonths` calendar months (clamping month-end / leap-day cleanly)
+ * and subtracts 1 calendar day:
+ * - 2027-01-01 + 1 month  -> 2027-01-31
+ * - 2027-01-15 + 3 months -> 2027-04-14
+ */
+export function computePtValidUntil(
+  startYmd: string,
+  durationMonths: number,
+): string {
+  const nextCycleYmd = addDurationYmd(startYmd, durationMonths, 'MONTHS');
+  return addDurationYmd(nextCycleYmd, -1, 'DAYS');
+}

@@ -34,6 +34,7 @@ export interface AuthenticatedAdmin {
   mobile: string | null;
   role: AdminRole;
   active: boolean;
+  ptEnabled: boolean;
   lastLoginAt: Date | null;
   sessionId: string;
 }
@@ -129,6 +130,7 @@ export class AdminAuthGuard implements CanActivate {
           mobile: string | null;
           role: AdminRole;
           active: boolean;
+          pt_enabled: boolean;
           last_login_at: Date | null;
         }[]
       >`
@@ -142,6 +144,7 @@ export class AdminAuthGuard implements CanActivate {
           a."mobile",
           a."role",
           a."active",
+          a."pt_enabled",
           a."last_login_at"
         FROM ${ADMIN_SESSIONS_TABLE} AS s
         INNER JOIN ${ADMINS_TABLE} AS a ON a."id" = s."admin_id"
@@ -165,6 +168,7 @@ export class AdminAuthGuard implements CanActivate {
       mobile: session.mobile,
       role: session.role,
       active: session.active,
+      ptEnabled: session.pt_enabled,
       lastLoginAt: session.last_login_at,
       sessionId: session.session_id,
     };

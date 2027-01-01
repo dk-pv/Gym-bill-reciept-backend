@@ -76,6 +76,16 @@ export class ReceiptLineDto {
   @Min(1)
   @Max(12)
   ptDurationMonths?: number;
+  /** India calendar date (YYYY-MM-DD) for Personal Training start; defaults to today (IST) if omitted. */
+  @IsOptional()
+  @Matches(DATE_ONLY, {
+    message: 'PT Start Date must be a valid YYYY-MM-DD date.',
+  })
+  @IsISO8601(
+    { strict: true },
+    { message: 'PT Start Date is not a valid calendar date.' },
+  )
+  ptStartDate?: string;
 }
 
 /** Fixed prices and totals are always computed on the server from database records. */

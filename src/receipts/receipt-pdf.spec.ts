@@ -399,6 +399,8 @@ describe('receipt PDF layout', () => {
           ptSections: 10,
           ptDurationMonths: 3,
           ptRatePerSection: D('800'),
+          ptStartDate: new Date('2027-01-15T00:00:00.000Z'),
+          ptEndDate: new Date('2027-04-14T00:00:00.000Z'),
           ptStaffName: 'Rahul',
         },
       ],
@@ -415,6 +417,8 @@ describe('receipt PDF layout', () => {
     expect(lines).toContain('PT Staff: Rahul');
     expect(lines).toContain('Sessions: 10');
     expect(lines).toContain('Duration: 3 Months');
+    expect(lines).toContain('PT Start Date: 15/01/2027');
+    expect(lines).toContain('PT Valid Until: 14/04/2027');
     expect(lines).toContain('Rate per Session: ₹800');
     expect(lines).toContain('Total: ₹8,000');
 

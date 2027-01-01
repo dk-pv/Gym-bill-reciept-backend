@@ -1,4 +1,5 @@
 import {
+  computePtValidUntil,
   financialYear,
   formatReceiptNumber,
   istDayStart,
@@ -32,5 +33,23 @@ describe('istDayStart', () => {
     expect(istDayStart('2026-12-14').toISOString()).toBe(
       '2026-12-13T18:30:00.000Z',
     );
+  });
+});
+
+describe('computePtValidUntil', () => {
+  it('calculates inclusive 1-month and multi-month PT validity dates', () => {
+    expect(computePtValidUntil('2027-01-01', 1)).toBe('2027-01-31');
+    expect(computePtValidUntil('2027-01-15', 3)).toBe('2027-04-14');
+    expect(computePtValidUntil('2027-01-01', 12)).toBe('2027-12-31');
+    expect(computePtValidUntil('2027-12-15', 2)).toBe('2028-02-14');
+  });
+
+  it('handles month-end and leap-year boundaries consistently', () => {
+    expect(computePtValidUntil('2027-01-31', 1)).toBe('2027-02-27');
+    expect(computePtValidUntil('2027-02-01', 1)).toBe('2027-02-28');
+    expect(computePtValidUntil('2027-03-31', 1)).toBe('2027-04-29');
+    expect(computePtValidUntil('2028-01-31', 1)).toBe('2028-02-28');
+    expect(computePtValidUntil('2028-02-01', 1)).toBe('2028-02-29');
+    expect(computePtValidUntil('2028-02-29', 12)).toBe('2029-02-27');
   });
 });
